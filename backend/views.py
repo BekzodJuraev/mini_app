@@ -6093,13 +6093,30 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
 class DownloadPDFReportAPIView(APIView):
     """
     GET: Выгрузка PDF-отчета по замерам ребёнка:
-    - Правка 7: логотип MED AVATAR и номер страницы внизу
-    - Правка 11: заголовок 'Витальные показатели (по датам)' не отрывается от шапки и первой строки (KeepTogether)
-    - Правка 12: шапка таблицы 'Режим и поведение' повторяется на каждой странице (repeatRows=1)
+    - Поддержка языка через Accept-Language / ?lang= (pdf_t)
+    - Очистка скобок у feeding_type (список -> строка через запятую)
+    - Логотип MED AVATAR и номер страницы внизу
+    - Заголовки и шапки таблиц не отрываются от данных (NOSPLIT + repeatRows=1)
     """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        lang = _get_request_lang(request)
+
+        def t(s):
+            return pdf_t(s, lang)
+
+        def fmt_num(val):
+            return str(val) if val not in (None, "") else t("Не указано")
+
+        def fmt_text(val):
+            if val in (None, "", []):
+                return t("Не указано")
+            if isinstance(val, list):
+                cleaned = ", ".join(str(x).strip() for x in val if str(x).strip())
+                return t(cleaned) if cleaned else t("Не указано")
+            return t(str(val).strip())
+
         child_profile = request.user.profile
 
         completed_measurements = ChildMeasurement.objects.filter(
@@ -6109,7 +6126,7 @@ class DownloadPDFReportAPIView(APIView):
 
         if not completed_measurements.exists():
             return Response(
-                {"detail": "Нет зафиксированных данных для формирования отчёта."},
+                {"detail": t("Нет зафиксированных данных для формирования отчёта.")},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -6178,8 +6195,8 @@ class DownloadPDFReportAPIView(APIView):
         )
 
         # 1. Шапка
-        elements.append(Paragraph("Отчёт наблюдений ребёнка", title_style))
-        elements.append(Paragraph("Документ содержит все зафиксированные показатели ребёнка по датам.", subtitle_style))
+        elements.append(Paragraph(t("Отчёт наблюдений ребёнка"), title_style))
+        elements.append(Paragraph(t("Документ содержит все зафиксированные показатели ребёнка по датам."), subtitle_style))
 
         # 2. Инфо о ребенке
         first_rec = completed_measurements.first()
@@ -6188,14 +6205,14 @@ class DownloadPDFReportAPIView(APIView):
         start_dt = (first_rec.actual_date or first_rec.scheduled_date).strftime('%d.%m.%Y')
         end_dt = (last_rec.actual_date or last_rec.scheduled_date).strftime('%d.%m.%Y')
 
-        child_full_name = f"{getattr(child_profile, 'name', '')} {getattr(child_profile, 'lastname', '')}".strip() or "Не указано"
+        child_full_name = f"{getattr(child_profile, 'name', '')} {getattr(child_profile, 'lastname', '')}".strip() or t("Не указано")
         dob = getattr(child_profile, 'date_birth', None)
-        dob_str = dob.strftime('%d.%m.%Y') if dob else "Не указано"
+        dob_str = dob.strftime('%d.%m.%Y') if dob else t("Не указано")
 
         info_data = [
-            [Paragraph("<b>Имя ребёнка</b>", cell_header_style), Paragraph(child_full_name, cell_body_style)],
-            [Paragraph("<b>Дата рождения</b>", cell_header_style), Paragraph(dob_str, cell_body_style)],
-            [Paragraph("<b>Период наблюдения</b>", cell_header_style), Paragraph(f"{start_dt} – {end_dt}", cell_body_style)],
+            [Paragraph(f"<b>{t('Имя ребёнка')}</b>", cell_header_style), Paragraph(child_full_name, cell_body_style)],
+            [Paragraph(f"<b>{t('Дата рождения')}</b>", cell_header_style), Paragraph(dob_str, cell_body_style)],
+            [Paragraph(f"<b>{t('Период наблюдения')}</b>", cell_header_style), Paragraph(f"{start_dt} – {end_dt}", cell_body_style)],
         ]
 
         info_table = Table(info_data, colWidths=[140, 390])
@@ -6208,7 +6225,7 @@ class DownloadPDFReportAPIView(APIView):
             ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
         ]))
 
-        elements.append(Paragraph("Информация о ребёнке", section_heading))
+        elements.append(Paragraph(t("Информация о ребёнке"), section_heading))
         elements.append(info_table)
         elements.append(Spacer(1, 8))
 
@@ -6219,17 +6236,17 @@ class DownloadPDFReportAPIView(APIView):
             ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#CBD5E1')),
             ('TOPPADDING', (0, 0), (-1, -1), 4),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-            ('NOSPLIT', (0, 0), (-1, 1)),  # держит шапку и 1-ю строку данных вместе
+            ('NOSPLIT', (0, 0), (-1, 1)),
         ])
 
         # 3. Физическое развитие
         phys_data = [[
-            Paragraph("Дата", cell_header_style),
-            Paragraph("Рост (см)", cell_header_style),
-            Paragraph("Вес (кг)", cell_header_style),
-            Paragraph("Окружность головы (см)", cell_header_style),
-            Paragraph("Окружность груди (см)", cell_header_style),
-            Paragraph("ИМТ", cell_header_style),
+            Paragraph(t("Дата"), cell_header_style),
+            Paragraph(t("Рост (см)"), cell_header_style),
+            Paragraph(t("Вес (кг)"), cell_header_style),
+            Paragraph(t("Окружность головы (см)"), cell_header_style),
+            Paragraph(t("Окружность груди (см)"), cell_header_style),
+            Paragraph(t("ИМТ"), cell_header_style),
         ]]
 
         for m in completed_measurements:
@@ -6237,25 +6254,25 @@ class DownloadPDFReportAPIView(APIView):
             p = m.physical_development or {}
             phys_data.append([
                 Paragraph(d_str, cell_body_style),
-                Paragraph(str(p.get('height_cm', 'Не указано')), cell_body_style),
-                Paragraph(str(p.get('weight_kg', 'Не указано')), cell_body_style),
-                Paragraph(str(p.get('head_circ_cm', 'Не указано')), cell_body_style),
-                Paragraph(str(p.get('chest_circ_cm', 'Не указано')), cell_body_style),
-                Paragraph(str(p.get('bmi', 'Не указано')), cell_body_style),
+                Paragraph(fmt_num(p.get('height_cm')), cell_body_style),
+                Paragraph(fmt_num(p.get('weight_kg')), cell_body_style),
+                Paragraph(fmt_num(p.get('head_circ_cm')), cell_body_style),
+                Paragraph(fmt_num(p.get('chest_circ_cm')), cell_body_style),
+                Paragraph(fmt_num(p.get('bmi')), cell_body_style),
             ])
 
         phys_table = Table(phys_data, colWidths=[70, 90, 80, 115, 115, 60], repeatRows=1)
         phys_table.setStyle(table_base_style)
-        elements.append(Paragraph("Физическое развитие (по датам)", section_heading))
+        elements.append(Paragraph(t("Физическое развитие (по датам)"), section_heading))
         elements.append(phys_table)
         elements.append(Spacer(1, 8))
 
-        # 4. Витальные показатели (Правки 11 и 12: заголовок + шапка + 1-я строка не разрываются + repeatRows=1)
+        # 4. Витальные показатели
         vitals_data = [[
-            Paragraph("Дата", cell_header_style),
-            Paragraph("Температура тела (°C)", cell_header_style),
-            Paragraph("Частота пульса (уд/мин)", cell_header_style),
-            Paragraph("Частота дыхания (в мин)", cell_header_style),
+            Paragraph(t("Дата"), cell_header_style),
+            Paragraph(t("Температура тела (°C)"), cell_header_style),
+            Paragraph(t("Частота пульса (уд/мин)"), cell_header_style),
+            Paragraph(t("Частота дыхания (в мин)"), cell_header_style),
         ]]
 
         for m in completed_measurements:
@@ -6263,27 +6280,27 @@ class DownloadPDFReportAPIView(APIView):
             v = m.vital_signs or {}
             vitals_data.append([
                 Paragraph(d_str, cell_body_style),
-                Paragraph(str(v.get('body_temperature', 'Не указано')), cell_body_style),
-                Paragraph(str(v.get('pulse_rate', 'Не указано')), cell_body_style),
-                Paragraph(str(v.get('respiratory_rate', 'Не указано')), cell_body_style),
+                Paragraph(fmt_num(v.get('body_temperature')), cell_body_style),
+                Paragraph(fmt_num(v.get('pulse_rate')), cell_body_style),
+                Paragraph(fmt_num(v.get('respiratory_rate')), cell_body_style),
             ])
 
         vitals_table = Table(vitals_data, colWidths=[90, 140, 150, 150], repeatRows=1)
         vitals_table.setStyle(table_base_style)
-        elements.append(Paragraph("Витальные показатели (по датам)", section_heading))
+        elements.append(Paragraph(t("Витальные показатели (по датам)"), section_heading))
         elements.append(vitals_table)
         elements.append(Spacer(1, 8))
 
-        # 5. Режим и поведение (Правка 12: repeatRows=1 дублирует шапку на каждой странице)
+        # 5. Режим и поведение
         regime_data = [[
-            Paragraph("Дата", cell_header_style),
-            Paragraph("Сон (качество)", cell_header_style),
-            Paragraph("Часы сна", cell_header_style),
-            Paragraph("Питание", cell_header_style),
-            Paragraph("Стул", cell_header_style),
-            Paragraph("Мочеиспускание", cell_header_style),
-            Paragraph("Настроение", cell_header_style),
-            Paragraph("Активность", cell_header_style),
+            Paragraph(t("Дата"), cell_header_style),
+            Paragraph(t("Сон (качество)"), cell_header_style),
+            Paragraph(t("Часы сна"), cell_header_style),
+            Paragraph(t("Питание"), cell_header_style),
+            Paragraph(t("Стул"), cell_header_style),
+            Paragraph(t("Мочеиспускание"), cell_header_style),
+            Paragraph(t("Настроение"), cell_header_style),
+            Paragraph(t("Активность"), cell_header_style),
         ]]
 
         for m in completed_measurements:
@@ -6291,18 +6308,18 @@ class DownloadPDFReportAPIView(APIView):
             r = m.regime_and_behavior or {}
             regime_data.append([
                 Paragraph(d_str, cell_body_style),
-                Paragraph(str(r.get('sleep_quality', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('sleep_hours', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('feeding_type', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('stool_frequency', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('urination_frequency', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('mood', 'Не указано')), cell_body_style),
-                Paragraph(str(r.get('activity', 'Не указано')), cell_body_style),
+                Paragraph(fmt_text(r.get('sleep_quality')), cell_body_style),
+                Paragraph(fmt_num(r.get('sleep_hours')), cell_body_style),
+                Paragraph(fmt_text(r.get('feeding_type')), cell_body_style),
+                Paragraph(fmt_text(r.get('stool_frequency')), cell_body_style),
+                Paragraph(fmt_text(r.get('urination_frequency')), cell_body_style),
+                Paragraph(fmt_text(r.get('mood')), cell_body_style),
+                Paragraph(fmt_text(r.get('activity')), cell_body_style),
             ])
 
         regime_table = Table(regime_data, colWidths=[55, 65, 55, 70, 70, 80, 65, 70], repeatRows=1)
         regime_table.setStyle(table_base_style)
-        elements.append(Paragraph("Режим и поведение (по датам)", section_heading))
+        elements.append(Paragraph(t("Режим и поведение (по датам)"), section_heading))
         elements.append(regime_table)
 
         doc.build(elements, canvasmaker=MedAvatarNumberedCanvas)
@@ -6310,7 +6327,7 @@ class DownloadPDFReportAPIView(APIView):
         buffer.seek(0)
 
         filename = f"report_child_{child_profile.id}_{date.today().strftime('%Y%m%d')}.pdf"
-        send_pdf_to_telegram_async(child_profile, pdf_bytes, filename, caption="📊 Отчёт наблюдений ребёнка (по замерам)")
+        send_pdf_to_telegram_async(child_profile, pdf_bytes, filename, caption=t("📊 Отчёт наблюдений ребёнка (по замерам)"))
 
         return FileResponse(
             buffer,
@@ -6318,7 +6335,6 @@ class DownloadPDFReportAPIView(APIView):
             filename=filename,
             content_type='application/pdf'
         )
-
 
 class ChildIllnessSurveyCreateAPIView(APIView):
     """
@@ -6328,6 +6344,7 @@ class ChildIllnessSurveyCreateAPIView(APIView):
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser]
 
+    #@translate_api_response(fields=['title', 'description', 'system_display'])
     def get(self, request):
         profile = request.user.profile
         survey_id = request.query_params.get('id')
@@ -6436,14 +6453,19 @@ class ChildIllnessSurveyCreateAPIView(APIView):
 class DownloadIllnessReportPDFAPIView(APIView):
     """
     GET: Выгрузка PDF-отчёта по истории симптомов и жалоб ребёнка (Отчёт для педиатра):
+    - Поддержка языка через Accept-Language / ?lang= (pdf_t)
     - Локальное время записи
-    - В таблице ссылка на приложение ('Фото (приложение 1)' / 'имя.pdf (приложение 2)' / 'Не прикреплено')
+    - Выравнивание блока «Информация о ребёнке» по левому краю вровень с заголовком
     - В конце отчёта раздел 'Приложения': каждая страница прикреплённого PDF выводится крупно на отдельной странице
-      с указанием номера приложения, имени файла и номера страницы (стр. X из N).
     """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        lang = _get_request_lang(request)
+
+        def t(s):
+            return pdf_t(s, lang)
+
         try:
             import fitz  # PyMuPDF
         except ImportError:
@@ -6454,7 +6476,7 @@ class DownloadIllnessReportPDFAPIView(APIView):
 
         if not surveys.exists():
             return Response(
-                {"detail": "Нет зафиксированных данных для формирования отчёта."},
+                {"detail": t("Нет зафиксированных данных для формирования отчёта.")},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -6524,29 +6546,38 @@ class DownloadIllnessReportPDFAPIView(APIView):
             alignment=1,
         )
 
+        info_cell_style = ParagraphStyle(
+            'InfoCell',
+            parent=cell_body_style,
+            alignment=0,
+        )
+
         # 1. Шапка документа
-        elements.append(Paragraph("Отчёт наблюдений за состоянием ребёнка", title_style))
+        elements.append(Paragraph(t("Отчёт наблюдений за состоянием ребёнка"), title_style))
         elements.append(Paragraph(
-            "Данный отчёт формируется на основе всех симптомов и жалоб, введённых пользователем в приложении. "
-            "Отчёт может быть передан педиатру для анализа состояния ребёнка.",
+            t("Данный отчёт формируется на основе всех симптомов и жалоб, введённых пользователем в приложении. "
+              "Отчёт может быть передан педиатру для анализа состояния ребёнка."),
             subtitle_style
         ))
 
-        # 2. Блок «Информация о ребёнке»
-        elements.append(Paragraph("Информация о ребёнке", section_heading))
+        # 2. Блок «Информация о ребёнке» (ровно по левому краю на одном уровне с заголовком)
+        elements.append(Paragraph(t("Информация о ребёнке"), section_heading))
 
-        child_name = f"{getattr(child_profile, 'name', '')} {getattr(child_profile, 'lastname', '')}".strip() or "Не указано"
+        child_name = f"{getattr(child_profile, 'name', '')} {getattr(child_profile, 'lastname', '')}".strip() or t("Не указано")
         child_dob = child_profile.date_birth.strftime('%d.%m.%Y') if (
             child_profile and child_profile.date_birth
-        ) else "Не указано"
+        ) else t("Не указано")
 
         info_data = [
-            [Paragraph("<b>Имя ребёнка:</b>", cell_body_style), Paragraph(child_name, cell_body_style)],
-            [Paragraph("<b>Дата рождения:</b>", cell_body_style), Paragraph(child_dob, cell_body_style)],
+            [Paragraph(f"<b>{t('Имя ребёнка:')}</b>", info_cell_style), Paragraph(child_name, info_cell_style)],
+            [Paragraph(f"<b>{t('Дата рождения:')}</b>", info_cell_style), Paragraph(child_dob, info_cell_style)],
         ]
-        info_table = Table(info_data, colWidths=[100, 435])
+        info_table = Table(info_data, colWidths=[110, 425])
         info_table.setStyle(TableStyle([
+            ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('LEFTPADDING', (0, 0), (0, -1), 0),
+            ('LEFTPADDING', (1, 0), (1, -1), 6),
             ('TOPPADDING', (0, 0), (-1, -1), 3),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
         ]))
@@ -6554,15 +6585,15 @@ class DownloadIllnessReportPDFAPIView(APIView):
         elements.append(Spacer(1, 10))
 
         # 3. Блок «История симптомов и жалоб»
-        elements.append(Paragraph("История симптомов и жалоб", section_heading))
+        elements.append(Paragraph(t("История симптомов и жалоб"), section_heading))
 
         table_data = [[
-            Paragraph("Дата записи", cell_header_style),
-            Paragraph("Основная жалоба", cell_header_style),
-            Paragraph("Интенсивность", cell_header_style),
-            Paragraph("Когда началось", cell_header_style),
-            Paragraph("Что предпринял", cell_header_style),
-            Paragraph("Фото / файл", cell_header_style),
+            Paragraph(t("Дата записи"), cell_header_style),
+            Paragraph(t("Основная жалоба"), cell_header_style),
+            Paragraph(t("Интенсивность"), cell_header_style),
+            Paragraph(t("Когда началось"), cell_header_style),
+            Paragraph(t("Что предпринял"), cell_header_style),
+            Paragraph(t("Фото / файл"), cell_header_style),
         ]]
 
         attachments_to_render = []
@@ -6582,9 +6613,9 @@ class DownloadIllnessReportPDFAPIView(APIView):
                 raw_filename = os.path.basename(s.file_attachment.name)
                 ext = os.path.splitext(raw_filename)[1].lower()
                 if ext in ['.jpg', '.jpeg', '.png', '.webp', '.bmp']:
-                    file_str = f"Фото (приложение {app_counter})"
+                    file_str = t(f"Фото (приложение {app_counter})")
                 else:
-                    file_str = f"{raw_filename} (приложение {app_counter})"
+                    file_str = f"{raw_filename} ({t(f'приложение {app_counter}')})"
 
                 attachments_to_render.append({
                     'num': app_counter,
@@ -6596,14 +6627,14 @@ class DownloadIllnessReportPDFAPIView(APIView):
                 })
                 app_counter += 1
             else:
-                file_str = "Не прикреплено"
+                file_str = t("Не прикреплено")
 
             table_data.append([
                 Paragraph(date_str, cell_body_style),
-                Paragraph(complaints_str, cell_body_style),
-                Paragraph(intensity_str, cell_body_style),
-                Paragraph(started_str, cell_body_style),
-                Paragraph(actions_str, cell_body_style),
+                Paragraph(t(complaints_str) if complaints_str != '-' else '-', cell_body_style),
+                Paragraph(t(intensity_str) if intensity_str != '-' else '-', cell_body_style),
+                Paragraph(t(started_str) if started_str != '-' else '-', cell_body_style),
+                Paragraph(t(actions_str) if actions_str != '-' else '-', cell_body_style),
                 Paragraph(file_str, cell_body_style),
             ])
 
@@ -6623,7 +6654,7 @@ class DownloadIllnessReportPDFAPIView(APIView):
             for idx_att, att in enumerate(attachments_to_render):
                 elements.append(PageBreak())
                 if idx_att == 0:
-                    elements.append(Paragraph("Приложения", title_style))
+                    elements.append(Paragraph(t("Приложения"), title_style))
 
                 try:
                     file_path = att['file_field'].path
@@ -6631,8 +6662,8 @@ class DownloadIllnessReportPDFAPIView(APIView):
 
                     if ext in ['.jpg', '.jpeg', '.png', '.webp', '.bmp']:
                         header_text = (
-                            f"Приложение {att['num']}: {att['raw_filename']} "
-                            f"(запись от {att['date_str']} — {att['complaints_str']})"
+                            f"{t('Приложение')} {att['num']}: {att['raw_filename']} "
+                            f"({t('запись от')} {att['date_str']} — {t(att['complaints_str'])})"
                         )
                         elements.append(Paragraph(header_text, section_heading))
                         max_h = 565 if idx_att == 0 else 600
@@ -6648,9 +6679,9 @@ class DownloadIllnessReportPDFAPIView(APIView):
                                     elements.append(PageBreak())
 
                                 page_header = (
-                                    f"Приложение {att['num']}: {att['raw_filename']} — "
-                                    f"стр. {page_idx} из {total_pages} "
-                                    f"(запись от {att['date_str']})"
+                                    f"{t('Приложение')} {att['num']}: {att['raw_filename']} — "
+                                    f"{t('стр.')} {page_idx} {t('из')} {total_pages} "
+                                    f"({t('запись от')} {att['date_str']})"
                                 )
                                 elements.append(Paragraph(page_header, section_heading))
 
@@ -6664,13 +6695,12 @@ class DownloadIllnessReportPDFAPIView(APIView):
                                     elements.append(rl_img)
                     else:
                         elements.append(Paragraph(
-                            f"Приложение {att['num']}: {att['raw_filename']}", section_heading
+                            f"{t('Приложение')} {att['num']}: {att['raw_filename']}", section_heading
                         ))
-                        elements.append(Paragraph(f"Файл вложения: {att['raw_filename']}", cell_body_style))
-                except Exception as e:
-                    print(f"Attachment render error ({att['raw_filename']}): {e}")
+                        elements.append(Paragraph(f"{t('Файл вложения')}: {att['raw_filename']}", cell_body_style))
+                except Exception:
                     elements.append(Paragraph(
-                        f"Не удалось отобразить вложение ({att['raw_filename']}).", cell_body_style
+                        f"{t('Не удалось отобразить вложение')} ({att['raw_filename']}).", cell_body_style
                     ))
 
         doc.build(elements, canvasmaker=MedAvatarNumberedCanvas)
@@ -6678,7 +6708,12 @@ class DownloadIllnessReportPDFAPIView(APIView):
         buffer.seek(0)
 
         filename = f"illness_report_{child_profile.id}_{date.today().strftime('%Y%m%d')}.pdf"
-        send_pdf_to_telegram_async(child_profile, pdf_bytes, filename, caption="🩺 Отчёт наблюдений за состоянием ребёнка (жалобы)")
+        send_pdf_to_telegram_async(
+            child_profile,
+            pdf_bytes,
+            filename,
+            caption=t("🩺 Отчёт наблюдений за состоянием ребёнка (жалобы)")
+        )
 
         return FileResponse(
             buffer,
@@ -6694,6 +6729,7 @@ class ChildHealthAnalysisRetrieveAPIView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
+    @translate_api_response(fields=['anaylis_chilld'])
     def get(self, request):
         profile = request.user.profile
 
@@ -7865,6 +7901,7 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
             status.HTTP_200_OK: "Врач не найден (экран 'Подходящий врач сейчас не найден')",
         }
     )
+    @translate_api_response(fields=['doctor.full_name','doctor.specialization'])
     def post(self, request):
         profile = request.user.profile
         serializer = ClientCreateConsultationSerializer(data=request.data)
@@ -8009,6 +8046,7 @@ class ClientPayConsultationMockAPIView(APIView):
             status.HTTP_409_CONFLICT: "Врач перешёл в Offline (подобран другой врач или врач не найден)"
         }
     )
+    @translate_api_response(fields=['doctor.full_name', 'doctor.specialization'])
     def post(self, request, consultation_id):
         profile = request.user.profile
         consultation = get_object_or_404(
