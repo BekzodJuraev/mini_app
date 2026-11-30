@@ -951,7 +951,7 @@ class UpdateAdultCredentialsAPIView(APIView):
         user.set_password(v_data['password'])
         user.save()
 
-        # 5. Обновляем telegram_id и пол в Profile
+        # 5. Обновляем telegram_id, пол и who_is в Profile
         update_fields = []
         if v_data.get('telegram_id') is not None:
             profile.telegram_id = v_data['telegram_id']
@@ -964,6 +964,14 @@ class UpdateAdultCredentialsAPIView(APIView):
         elif gender_lower == 'девочка':
             profile.gender = 'Женщина'
             update_fields.append('gender')
+
+        who_is_lower = str(profile.who_is or '').strip().lower()
+        if who_is_lower == 'сын':
+            profile.who_is = 'son'
+            update_fields.append('who_is')
+        elif who_is_lower == 'дочка':
+            profile.who_is = 'daughter'
+            update_fields.append('who_is')
 
         if update_fields:
             profile.save(update_fields=update_fields)
@@ -5419,7 +5427,7 @@ def _run_avatar_generation(profile_id):
         generate_avatars_for_profile(profile)
     except Exception as e:
         # Здесь логируем ошибку при необходимости
-        print(f"Error during async avatar generation for profile {profile_id}: {e}")
+        pass
     finally:
         # Обязательно закрываем соединения с БД в фоновом потоке
         db.connections.close_all()
@@ -5989,7 +5997,7 @@ class MedAvatarNumberedCanvas(pdf_canvas.Canvas):
                     preserveAspectRatio=True,
                 )
             except Exception as e:
-                print(f"Logo draw error: {e}")
+               pass
 
         # 2. Номер страницы по центру в самом низу: "стр 2/4"
         self.setFont(FONT_NAME, 9)
@@ -7075,10 +7083,10 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         elements.append(Spacer(1, 10))
 
         # Обновляем ИИ-анализ при каждой выгрузке по актуальным данным таблицы и цели
-        try:
-            update_nutrition_ai_report_for_profile(profile)
-        except Exception as e:
-            print(f"Nutrition AI report update error: {e}")
+        # try:
+        #     update_nutrition_ai_report_for_profile(profile)
+        # except Exception as e:
+        #     print(f"Nutrition AI report update error: {e}")
 
         report_obj = CaloriesReportProfile.objects.filter(profile=profile).first()
         diet_text = (
