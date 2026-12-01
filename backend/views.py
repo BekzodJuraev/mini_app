@@ -2597,22 +2597,23 @@ class DrugCheckbyDayView(APIView):
 
 
 
-    def post(self,request,notification_id):
+    def post(self, request, notification_id):
         today = localtime(now()).date()
         profile = request.user.profile
-        get_object_or_404(Notification_drugs,drugs__profile=profile)
-        try:
-            Check_Drugs.objects.get_or_create(
-                notification_id=notification_id,
-                date=today,
-            )
-            return Response({'message': 'Notification drug is checked'}, status=200)
-        except:
 
-            return Response({'message': 'Not Found'}, status=404)
+        notification = get_object_or_404(
+            Notification_drugs,
+            id=notification_id,
+            drugs__profile=profile,
+        )
 
-        return Response({'message': 'Invalid form data'}, status=status.HTTP_400_BAD_REQUEST)
+        Check_Drugs.objects.update_or_create(
+            notification=notification,
+            date=today,
+            defaults={'is_taken': True},
+        )
 
+        return Response({'message': 'Notification drug is checked'}, status=status.HTTP_200_OK)
 
 
 
