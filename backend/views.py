@@ -5682,7 +5682,7 @@ def calculate_next_measurement_date(birth_date: date, last_measurement_date: dat
 
     # 3–12 месяцев (от полных 3 месяцев до наступления полного 1 года) — каждые 14 дней
     elif full_years < 1:
-        return last_measurement_date + relativedelta(days=14)
+        return last_measurement_date + relativedelta(days=14) #asd
 
     # 1–3 года (от 1 года до наступления полных 3 лет) — 1 раз в месяц
     # relativedelta(months=1) для 31.01.2027 сам вернёт 28.02.2027 (а в 2028 — 29.02.2028)
