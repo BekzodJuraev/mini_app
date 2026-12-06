@@ -738,13 +738,25 @@ class EditCaloriesSer(serializers.ModelSerializer):
     # Текстовая правка от пользователя (например: "добавь хлеб")
     message = serializers.CharField(required=False, allow_blank=True)
     # Текущий список блюд после ручных правок (удаление/изменение граммовки)
-    current_details = serializers.ListField(child=serializers.JSONField(), required=False)
+    current_details = serializers.ListField(child=serializers.DictField(), required=False)
+    detail = serializers.ListField(child=serializers.DictField(), required=False)
+
+    def validate(self, attrs):
+        # Both spellings have the same payload shape as the photo report's detail response.
+        items = attrs.get('current_details', attrs.get('detail'))
+        if items is not None:
+            for item in items:
+                item['еда'] = serializers.CharField().run_validation(item.get('еда'))
+                weight = serializers.DecimalField(
+                    max_digits=12, decimal_places=4, min_value=0,
+                ).run_validation(item.get('вес'))
+                item['вес'] = float(weight)
+            attrs['current_details'] = items
+        return attrs
 
     class Meta:
         model = Calories
-        # Оставляем только те поля, которые мы реально принимаем и отдаем
-        fields = ['detail',  'message', 'current_details']
-        read_only_fields = ['detail'] # Эти
+        fields = ['id', 'detail', 'message', 'current_details']
 
 class EditCaloriesPetSer(serializers.ModelSerializer):
     # Текстовая правка от пользователя (например: "добавь хлеб")
@@ -973,7 +985,7 @@ class GetDrugSer(serializers.ModelSerializer):
                 "id": n.id,
                 "time": n.time,
                 # Проверяем, есть ли чек на сегодня (он уже в памяти благодаря Prefetch)
-                "is_taken": n.checks.exists()
+                "is_taken": any(check.is_taken for check in n.checks.all())
             }
             for n in notifications
         ]

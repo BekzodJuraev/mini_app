@@ -1,19 +1,50 @@
+import logging
+import sys
+from threading import Lock
+
 import cv2
 import numpy as np
-import insightface
 from insightface.app import FaceAnalysis
 
+logger = logging.getLogger(__name__)
+
+
+def _log_insightface_output(*values, sep=' ', **kwargs):
+    try:
+        logger.debug('%s', (sep or ' ').join(map(str, values)))
+    except OSError:
+        # Diagnostics must not abort model initialization when a log stream fails.
+        pass
+
+
+def configure_insightface_logging():
+    # Legacy InsightFace prints from these modules. Scope the override to its
+    # diagnostics so other Django requests keep their normal output streams.
+    for name in (
+        'insightface.app.face_analysis',
+        'insightface.model_zoo.model_zoo',
+        'insightface.model_zoo.inswapper',
+        'insightface.utils.storage',
+        'insightface.utils.download',
+    ):
+        module = sys.modules.get(name)
+        if module is not None:
+            module.print = _log_insightface_output
+
+
 class InsightFaceSingleton:
-    _instance = None
     _app = None
+    _lock = Lock()
 
     @classmethod
     def get_app(cls):
-        if cls._app is None:
-            # Загружаем модель только при первом реальном запросе
-            cls._app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider'])
-            cls._app.prepare(ctx_id=0, det_size=(640, 640))
-        return cls._app
+        with cls._lock:
+            if cls._app is None:
+                configure_insightface_logging()
+                app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider'])
+                app.prepare(ctx_id=-1, det_size=(640, 640))
+                cls._app = app
+            return cls._app
 
 
 def validate_user_avatar(image_file):
@@ -53,5 +84,6 @@ def validate_user_avatar(image_file):
 
         return True, None
 
-    except Exception as e:
-        return False, f"Ошибка при обработке изображения: {str(e)}"
+    except Exception:
+        logger.exception('Could not validate a profile photo')
+        return False, 'Не удалось проверить фото. Попробуйте загрузить его ещё раз.'

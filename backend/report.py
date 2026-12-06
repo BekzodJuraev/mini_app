@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 import openai
 from datetime import date
@@ -13,6 +14,7 @@ from .models import (
 )
 from .prompt import generate_scales_summary_ai
 
+logger = logging.getLogger(__name__)
 
 
 def clean_and_truncate_analysis_text(text: str, max_len: int = 380) -> str:
@@ -216,12 +218,13 @@ def collect_all_user_health_data(profile) -> dict:
 
 
 
-def get_or_update_scales_summary_report(profile):
+def get_or_update_scales_summary_report(profile, *, collected_data=None):
     """
     Проверяет MD5-хэш данных: если данные не менялись и в старом тексте нет технических слов,
     возвращает готовый объект из БД. Иначе обновляет через ИИ.
     """
-    collected_data = collect_all_user_health_data(profile)
+    if collected_data is None:
+        collected_data = collect_all_user_health_data(profile)
     ai_payload = collected_data["ai_payload"]
 
     raw_json = json.dumps(ai_payload, ensure_ascii=False, sort_keys=True, default=str)
@@ -244,8 +247,8 @@ def get_or_update_scales_summary_report(profile):
 
     try:
         ai_res = generate_scales_summary_ai(ai_payload)
-    except Exception as e:
-        print(f"Error generating scales summary AI report: {e}")
+    except Exception:
+        logger.exception('Failed to generate the health summary for profile %s', profile.pk)
         ai_res = {}
 
     report_obj, _ = GeneralHealthReportProfile.objects.update_or_create(

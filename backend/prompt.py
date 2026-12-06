@@ -1,3 +1,5 @@
+import logging
+
 import openai
 import base64
 
@@ -57,8 +59,8 @@ def translate_text_on_the_fly(payload, target_lang: str):
             return json.loads(result_text)
         return result_text
 
-    except Exception as e:
-        print(f"Ошибка ИИ при переводе: {e}")
+    except Exception:
+        logging.getLogger(__name__).exception('Translation failed for language %s', target_lang)
         return payload  # В случае сбоя возвращаем оригинал
 
 def testadmin(full_context_for_ai):
@@ -519,6 +521,10 @@ def chat_update(data: dict, message: str) -> dict:
     РЕЖИМ 2: ТОЧЕЧНАЯ ИЗОЛЯЦИЯ (Применяется, если указаны конкретные органы)
     - Если в тексте упоминаются только конкретные органы (например, "болит желудок"):
       -> Изменяй показатели ТОЛЬКО названных органов. Все остальные оставляй БЕЗ ИЗМЕНЕНИЙ.
+    - Сопоставляй описанную часть тела с существующим подпоказателем. Жалобы на коленный, плечевой, локтевой и другие
+      суставы относятся к полю "Гибкость суставов" в системе "Опорно-двигательный аппарат". Сохраняй названия полей JSON.
+    - При текущей боли или отёке сустава учитывай интенсивность боли, длительность и ограничение ходьбы или других
+      движений. Например, если неделю болит и отекает колено, боль 7 из 10 и мешает ходить, снизь "Гибкость суставов".
 
     ПРАВИЛА ТЯЖЕСТИ И ИЗМЕНЕНИЙ:
     1. КРИТИЧЕСКИЕ СИМПТОМЫ (кровоточит, острая боль, отказал): Сразу устанавливай затронутые органы в КРАСНАЮ ЗОНУ (1.0 - 2.5).
@@ -546,6 +552,8 @@ def chat_update(data: dict, message: str) -> dict:
     )
 
     result_json = json.loads(response["choices"][0]["message"]["content"])
+    if not isinstance(result_json, dict) or not result_json:
+        raise ValueError('Expected a non-empty object with health scores')
 
     # Автоматический пересчет средних значений на Python
     return recalculate_health_math(result_json)
@@ -747,7 +755,10 @@ def detect_context(message):
 
 ПРАВИЛА ОТВЕТА:
 1. Если запрос сложный и затрагивает несколько тем, перечисли ВСЕ подходящие категории через запятую без пробелов.
-2. Категорию health_update указывай ТОЛЬКО если пользователь сообщает о своих физических симптомах, болезнях, жалобах или динамике состояния здоровья.
+2. ОБЯЗАТЕЛЬНО добавляй health_update, когда пользователь сообщает о своих физических симптомах, болезни, жалобе
+   или изменении самочувствия, даже если он также просит совета. Например, «Колено неделю болит и отекает, боль
+   7 из 10, мешает ходить» относится к user_info,health_update. Жалобы другого человека, ребёнка или питомца и
+   общие вопросы о симптомах не относятся к health_update.
 3. Если вопрос касается ребёнка (его жалоб, пульса, замеров, периодов замеров, прививок, осмотров), ОБЯЗАТЕЛЬНО выбирай: user_family_members,user_children_health
 4. Если вопрос начинается с "Где...", "Как в приложении...", "Куда нажать...", "Где скачать..." (включая PDF-отчёт или детский отчёт), ОБЯЗАТЕЛЬНО добавляй: app_navigation
 5. Если контекст из базы НЕ требуется (простое приветствие, светский разговор, абстрактный вопрос), верни СТРОГО слово: none
@@ -773,12 +784,8 @@ none
     )
 
     raw_content = response.choices[0].message.content
-    clean_content = raw_content.replace("\n", " ").replace("\r", " ").strip().lower()
-
-    if not clean_content or clean_content == "none":
-        return []
-
-    return [x.strip() for x in clean_content.split(",") if x.strip() and x.strip() != "none"]
+    sections = (part.strip(' `."\'\t\r') for part in raw_content.lower().replace('\n', ',').split(','))
+    return [section for section in sections if section and section != 'none']
 def evaluate_food_healthiness(detail: str, is_pet: bool = False) -> str:
     """
     Универсальная функция для оценки полезности пищи через LLM.
@@ -849,8 +856,8 @@ def evaluate_food_healthiness(detail: str, is_pet: bool = False) -> str:
         )
         result = json.loads(response["choices"][0]["message"]["content"])
         return result.get("food_type", "good")
-    except Exception as e:
-        print(f"Ошибка LLM при оценке пищи (is_pet={is_pet}): {e}")
+    except Exception:
+        logging.getLogger(__name__).exception('Failed to assess food (is_pet=%s)', is_pet)
         return "good"  # Безопасный fallback
 
 def chat_system_pet(user_message, pet_context):
@@ -3289,7 +3296,8 @@ def get_nutrition_ai_analysis(nutrition_data: dict) -> dict:
     """
     system_prompt = """Ты — профессиональный врач-диетолог и нутрициолог.
 
-Твоя задача — проанализировать статистику питания пользователя за последние 30 дней (средние показатели калорий, белков, жиров, углеводов, клетчатки, воды, частоту приёмов пищи и установленную цель) и составить 2 блока в формате JSON.
+Твоя задача — проанализировать статистику питания пользователя за последние 30 дней (калории, белки, жиры, углеводы, клетчатка, частота приёмов пищи и установленная цель) и составить 2 блока в формате JSON.
+Не указывай объёмы воды и не оценивай её потребление: измеренный объём добавляется в отчёт отдельно.
 
 СТРОГИЕ ПРАВИЛА ФОРМАТА ОТВЕТА:
 1. Ответ ДОЛЖЕН БЫТЬ СТРОГО В ФОРМАТЕ JSON с двумя ключами:
@@ -3299,8 +3307,7 @@ def get_nutrition_ai_analysis(nutrition_data: dict) -> dict:
 2. ТРЕБОВАНИЯ К СОДЕРЖАНИЮ:
    A. "diet_report" (Отчёт о рационе):
       - Единый связный текст в 1 абзац (3-4 предложения без списков).
-      - Оцени, насколько средняя калорийность и БЖУ близки к установленной цели, стабильно ли потребление белков/жиров/углеводов и достаточно ли воды.
-      - Пример: "За последний месяц средняя калорийность рациона была близка к установленной цели. Потребление белков и жиров оставалось стабильным. В отдельные дни зафиксированы недостаточное потребление воды и превышение нормы углеводов."
+      - Оцени, насколько средняя калорийность и БЖУ близки к установленной цели пользователя, если она указана. Основывай выводы только на переданных средних значениях.
 
    B. "general_recommendations" (Общие рекомендации):
       - Единый связный текст в 1 абзац (2-3 предложения без списков).
@@ -3319,7 +3326,9 @@ def get_nutrition_ai_analysis(nutrition_data: dict) -> dict:
     response = openai.ChatCompletion.create(
         model=MODEL,
         messages=messages,
-        response_format={"type": "json_object"}
+        response_format={"type": "json_object"},
+        request_timeout=8,
+        timeout=8,
     )
 
     result_text = response["choices"][0]["message"]["content"]
@@ -3372,7 +3381,9 @@ def generate_scales_summary_ai(ai_payload: dict) -> dict:
     response = openai.ChatCompletion.create(
         model=MODEL,
         messages=messages,
-        response_format={"type": "json_object"}
+        response_format={"type": "json_object"},
+        request_timeout=8,
+        timeout=8,
     )
 
     result_text = response["choices"][0]["message"]["content"]

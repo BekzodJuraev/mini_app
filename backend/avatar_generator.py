@@ -1,34 +1,31 @@
 import os
 import shutil
 import time
+from threading import Lock
+
 import cv2
-import numpy as np
 import insightface
-from insightface.app import FaceAnalysis
 from django.conf import settings
 
-_APP = None
+from .validate_photo import InsightFaceSingleton, configure_insightface_logging
+
 _SWAPPER = None
-
-
-def get_face_app():
-    global _APP
-    if _APP is None:
-        _APP = FaceAnalysis(
-            name="buffalo_l", providers=["CPUExecutionProvider"]
-        )
-        _APP.prepare(ctx_id=-1, det_size=(640, 640))
-    return _APP
+_SWAPPER_LOCK = Lock()
 
 
 def get_swapper():
     global _SWAPPER
-    if _SWAPPER is None:
-        swapper_path = os.path.join(settings.BASE_DIR, "inswapper_128.onnx")
-        if not os.path.exists(swapper_path):
-            raise FileNotFoundError(f"Файл модели не найден по пути: {swapper_path}")
-        _SWAPPER = insightface.model_zoo.get_model(swapper_path, download=False)
-    return _SWAPPER
+    with _SWAPPER_LOCK:
+        if _SWAPPER is None:
+            swapper_path = os.path.join(settings.BASE_DIR, 'inswapper_128.onnx')
+            if not os.path.isfile(swapper_path):
+                raise FileNotFoundError(f'Файл модели не найден по пути: {swapper_path}')
+            configure_insightface_logging()
+            swapper = insightface.model_zoo.get_model(swapper_path, download=False)
+            if swapper is None:
+                raise RuntimeError('InsightFace did not load the avatar model')
+            _SWAPPER = swapper
+        return _SWAPPER
 
 
 def is_system_avatar(filename: str) -> bool:
@@ -59,7 +56,7 @@ def generate_avatars_for_profile(profile, request=None):
     if user_img is None:
         return False
 
-    app = get_face_app()
+    app = InsightFaceSingleton.get_app()
     swapper = get_swapper()
 
     user_faces = app.get(user_img)
@@ -80,8 +77,7 @@ def generate_avatars_for_profile(profile, request=None):
     general_avatar_urls = []
     system_avatar_urls = []
 
-    # Генерируем уникальный таймштамп для этой итерации
-    timestamp = int(time.time())
+    version = time.time_ns()
 
     for filename in os.listdir(templates_dir):
         if filename.lower().endswith((".png", ".jpg", ".jpeg")):
@@ -121,12 +117,12 @@ def generate_avatars_for_profile(profile, request=None):
             else:
                 final_res = swapped_bgr
 
-            # 2. УНИКАЛЬНОЕ ИМЯ: добавляем timestamp к имени сохраняемого файла
             name_without_ext, ext = os.path.splitext(filename)
-            out_filename = f"{name_without_ext}_{timestamp}{ext}"
+            out_filename = f'{name_without_ext}_{version}{ext}'
             out_file_path = os.path.join(abs_output_dir, out_filename)
 
-            cv2.imwrite(out_file_path, final_res)
+            if not cv2.imwrite(out_file_path, final_res):
+                raise OSError(f'Could not write avatar image {out_file_path}')
 
             file_url = f"{settings.MEDIA_URL}result_avatar/{folder_name}/{out_filename}"
 
@@ -135,6 +131,9 @@ def generate_avatars_for_profile(profile, request=None):
                 system_avatar_urls.append(file_url)
             else:
                 general_avatar_urls.append(file_url)
+
+    if not (general_avatar_urls or system_avatar_urls):
+        return False
 
     profile.generated_avatars = general_avatar_urls
     profile.system_avatars = system_avatar_urls

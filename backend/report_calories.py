@@ -1,36 +1,43 @@
-from datetime import timedelta
+import logging
+import re
+from datetime import datetime, time, timedelta
+
 from django.utils import timezone
+
+from .models import Calories, CaloriesReportProfile, NutritionGoal, NutritionGoalHistory
+from .profile_time import get_profile_timezone
 from .prompt import get_nutrition_ai_analysis
-from .models import Calories, NutritionGoal, CaloriesReportProfile
+
+logger = logging.getLogger(__name__)
+VOLUME_PATTERN = re.compile(r'\d\s*(?:мл|л|литр\w*|миллилитр\w*|ml|l|lit[er]+s?)\b', re.IGNORECASE)
 
 
-def calculate_monthly_nutrition_stats(profile):
+def calculate_monthly_nutrition_stats(profile, report_at=None):
     """
     Считает статистику питания за последние 30 дней только по подтвержденным записям (saved=True):
     - проценты выполнения нормы калорий по дням БЕЗ обрезки на 100%
     - среднюю частоту приёмов пищи в день (за дни, когда велись записи)
     - средние КБЖУ, клетчатку и воду за активные дни
     """
-    today = timezone.localtime(timezone.now()).date()
+    report_at = report_at or timezone.now()
+    profile_tz = get_profile_timezone(profile)
+    today = timezone.localdate(report_at, profile_tz)
     start_date = today - timedelta(days=29)
     dates_list = [start_date + timedelta(days=i) for i in range(30)]
 
     records = Calories.objects.filter(
         profile=profile,
-        created_at__date__range=(start_date, today),
+        created_at__gte=datetime.combine(start_date, time.min, tzinfo=profile_tz),
+        created_at__lte=report_at,
         saved=True
-    )
-
-    if not records.exists():
-        return None
+    ).only('created_at', 'total', 'water_intake')
 
     goal = NutritionGoal.objects.filter(profile=profile).first()
     goal_calories = goal.calories if (goal and goal.calories and goal.calories > 0) else 0
 
     daily_totals = {}
     for r in records:
-        dt = timezone.localtime(r.created_at) if timezone.is_aware(r.created_at) else r.created_at
-        d = dt.date()
+        d = timezone.localdate(r.created_at, profile_tz)
         if d not in daily_totals:
             daily_totals[d] = {
                 'meals_count': 0,
@@ -51,16 +58,11 @@ def calculate_monthly_nutrition_stats(profile):
             daily_totals[d]['carbs'] += float(r.total.get('углеводы', 0) or 0)
             daily_totals[d]['fiber'] += float(r.total.get('клетчатка', 0) or 0)
 
-        # Вода за приём: чистая вода (water_intake) + вода внутри продуктов из detail
-        water_from_food = 0.0
-        if isinstance(r.detail, list):
-            for item in r.detail:
-                if isinstance(item, dict):
-                    water_from_food += float(item.get('вода', 0) or 0)
-
-        daily_totals[d]['water'] += float(r.water_intake or 0) + water_from_food
+        daily_totals[d]['water'] += float(r.water_intake or 0)
 
     active_days_count = len(daily_totals)
+    if not active_days_count:
+        return None
     avg_meals = round(sum(x['meals_count'] for x in daily_totals.values()) / active_days_count, 1)
     avg_kcal = round(sum(x['kcal'] for x in daily_totals.values()) / active_days_count)
     avg_protein = round(sum(x['protein'] for x in daily_totals.values()) / active_days_count)
@@ -69,13 +71,15 @@ def calculate_monthly_nutrition_stats(profile):
     avg_fiber = round(sum(x['fiber'] for x in daily_totals.values()) / active_days_count)
     avg_water = round(sum(x['water'] for x in daily_totals.values()) / active_days_count, 2)
 
-    # Проценты выполнения дневной нормы калорий за каждый из 30 дней (без обрезки на 100%)
+    history = NutritionGoalHistory.objects.filter(profile=profile)
+    baseline = history.filter(effective_date__lt=start_date).order_by('-effective_date').first()
+    changes = dict(history.filter(effective_date__range=(start_date, today)).values_list('effective_date', 'calories'))
+    daily_goal = baseline.calories if baseline else 0
     percentages_list = []
-    if goal_calories > 0:
-        for d in dates_list:
-            day_kcal = daily_totals.get(d, {}).get('kcal', 0.0)
-            pct = round((day_kcal / goal_calories) * 100, 1)
-            percentages_list.append(pct)
+    for d in dates_list:
+        daily_goal = changes.get(d, daily_goal)
+        day_kcal = daily_totals.get(d, {}).get('kcal', 0.0)
+        percentages_list.append(round(100 * day_kcal / daily_goal, 1) if daily_goal else None)
 
     return {
         "dates_list": dates_list,
@@ -105,18 +109,12 @@ def calculate_monthly_nutrition_stats(profile):
     }
 
 
-def update_nutrition_ai_report_for_profile(profile):
-    """
-    Пересчитывает статистику за 30 дней и сохраняет актуальный ответ ИИ в CaloriesReportProfile.
-    """
-    stats = calculate_monthly_nutrition_stats(profile)
-    if not stats:
-        return
-
+def update_nutrition_ai_report_for_profile(profile, stats):
+    # The PDF adds the measured water volume directly from the same stats used in its table.
     payload_for_ai = {
         "has_goal": stats["has_goal"],
-        "user_goal": stats["goal"],  # None, если цель удалена
-        "monthly_averages": stats["averages"],
+        "user_goal": stats["goal"],
+        "monthly_averages": {key: value for key, value in stats['averages'].items() if key != 'water_liters'},
         "instruction": (
             "Цель по калориям НЕ задана. СТРОГО ЗАПРЕЩЕНО сравнивать питание с какой-либо целью или упоминать прежние цели."
             if not stats["has_goal"]
@@ -126,12 +124,16 @@ def update_nutrition_ai_report_for_profile(profile):
 
     try:
         ai_res = get_nutrition_ai_analysis(payload_for_ai)
-        CaloriesReportProfile.objects.update_or_create(
+        defaults = {}
+        for field in ('diet_report', 'general_recommendations'):
+            value = ai_res.get(field) or ''
+            defaults[field] = value if isinstance(value, str) and not VOLUME_PATTERN.search(value) else ''
+
+        report, _ = CaloriesReportProfile.objects.update_or_create(
             profile=profile,
-            defaults={
-                "diet_report": ai_res.get("diet_report", ""),
-                "general_recommendations": ai_res.get("general_recommendations", ""),
-            }
+            defaults=defaults,
         )
-    except Exception as e:
-        print(f"Error generating nutrition AI report: {e}")
+        return report
+    except Exception:
+        logger.exception('Failed to generate nutrition report for profile %s', profile.pk)
+        return None
