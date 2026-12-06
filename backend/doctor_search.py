@@ -1,12 +1,28 @@
-import json
-import openai
-from .models import DoctorProfile,Consultation
-from django.db.models import Max, F
-MODEL = "gpt-4o-mini"
 import io
+import json
+import logging
 import re
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+
+import openai
+from django.db.models import F, Max
+from rest_framework import status
+from rest_framework.exceptions import APIException
+
+from .models import Consultation, DoctorProfile
+
+
+MODEL = 'gpt-4o-mini'
+logger = logging.getLogger(__name__)
+
+
+class DoctorMatchingUnavailable(APIException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_detail = 'Подбор врача временно недоступен. Попробуйте ещё раз.'
+    default_code = 'doctor_matching_unavailable'
+
+
 def extract_file_text(file_obj, max_chars: int = 4000) -> str:
     """
     Универсально извлекает текст из PDF, DOCX, DOC и TXT (UploadedFile / FieldFile),
@@ -126,7 +142,7 @@ def match_online_doctor_with_ai(
     filename: str = None,
     file_obj=None,
     exclude_doctor_ids: list = None
-) -> DoctorProfile:
+) -> DoctorProfile | None:
     """
     Подбирает подходящего СВОБОДНОГО врача Online с учётом жалобы И содержимого PDF.
     Между подходящими свободными врачами распределяет заявки по очереди (Round-Robin).
@@ -202,16 +218,28 @@ def match_online_doctor_with_ai(
                     )
                 }
             ],
-            response_format={"type": "json_object"}
+            response_format={"type": "json_object"},
+            request_timeout=15,
         )
         res_data = json.loads(response["choices"][0]["message"]["content"])
-        suitable_ids = {int(i) for i in (res_data.get("suitable_doctor_ids") or [])}
+        reported_ids = res_data['suitable_doctor_ids']
+        if not isinstance(reported_ids, list):
+            raise ValueError('Expected a list of doctor IDs')
 
+        suitable_ids = {
+            int(value) for value in reported_ids
+            if type(value) is int or (isinstance(value, str) and value.isdecimal())
+        }
         for doc in online_doctors:
             if doc.id in suitable_ids:
                 return doc
 
+        if reported_ids:
+            raise ValueError('No returned doctor ID is in the candidate list')
         return None
-    except Exception as e:
-        print(f"AI doctor match error: {e}")
-        return online_doctors[0]
+    except Exception as error:
+        logger.warning(
+            'Doctor matching failed (%s, HTTP status: %s)',
+            type(error).__name__, getattr(error, 'http_status', None),
+        )
+        raise DoctorMatchingUnavailable() from error

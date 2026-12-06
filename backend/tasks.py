@@ -2,7 +2,12 @@ from django.conf import settings
 import telegram
 from config import API_TOKEN
 from .models import Check_Drugs, Notification_drugs
-from datetime import date
+from django.utils import timezone
+from .profile_time import get_profile_timezone
+import logging
+from threading import Thread
+
+logger = logging.getLogger(__name__)
 # Инициализация бота
 bot = telegram.Bot(API_TOKEN)
 
@@ -59,12 +64,13 @@ def send_medication_reminder(user_id, category, name, day,time_day, method,**kwa
     send_user_notification(user_id, text)
 
 def send_missed_medication_warning(user_id, notif_id, **kwargs):
-    check = Check_Drugs.objects.filter(
-        notification_id=notif_id,
-        date=date.today()
-    ).first()
+    notification = Notification_drugs.objects.select_related('drugs__profile').filter(pk=notif_id).first()
+    if notification is None:
+        return
+    today = timezone.localdate(timezone=get_profile_timezone(notification.drugs.profile))
+    taken = Check_Drugs.objects.filter(notification=notification, date=today, is_taken=True).exists()
 
-    if check is None:
+    if not taken:
         text = (
             f"⚠️ *Вы пропустили приём лекарства*\n\n"
             f"Сегодня лекарство  не было отмечено как принято."
@@ -90,10 +96,7 @@ def send_female_health_reminder(user_id, title, description, **kwargs):
 
 import io
 def send_pdf_to_telegram_async(profile, pdf_bytes: bytes, filename: str, caption: str = "Ваш PDF-отчёт"):
-    """
-    Синхронно отправляет сгенерированный PDF-файл в Telegram-бот по telegram_id
-    (если скачивают из детского профиля без своего telegram_id — берет telegram_id родителя).
-    """
+    """Send a copy to Telegram independently of the PDF download."""
 
     tg_id = getattr(profile, 'telegram_id', None)
     if not tg_id and getattr(profile, 'family', None):
@@ -102,14 +105,15 @@ def send_pdf_to_telegram_async(profile, pdf_bytes: bytes, filename: str, caption
     if not tg_id:
         return
 
+    def send_report():
+        try:
+            with io.BytesIO(pdf_bytes) as document:
+                document.name = filename
+                bot.send_document(chat_id=tg_id, document=document, filename=filename, caption=caption)
+        except Exception:
+            logger.exception('Failed to send PDF report to Telegram')
+
     try:
-        doc_file = io.BytesIO(pdf_bytes)
-        doc_file.name = filename
-        bot.send_document(
-            chat_id=tg_id,
-            document=doc_file,
-            filename=filename,
-            caption=caption
-        )
-    except Exception as e:
-        print(f"Telegram PDF send error: {e}")
+        Thread(target=send_report, daemon=True).start()
+    except RuntimeError:
+        logger.exception('Could not start Telegram PDF delivery')

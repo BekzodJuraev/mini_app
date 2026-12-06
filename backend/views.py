@@ -1,6 +1,6 @@
 from rest_framework.permissions import IsAuthenticated
 from django.db.models import ExpressionWrapper, F, DurationField, DateField
-from datetime import date,timedelta
+from datetime import date, datetime, timedelta
 from django.db import transaction
 from rest_framework.parsers import MultiPartParser, FormParser
 from collections import defaultdict
@@ -9,7 +9,9 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.http import FileResponse
 import io
-import hashlib
+import logging
+from functools import partial
+from xml.sax.saxutils import escape
 
 import os
 import uuid
@@ -19,7 +21,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from reportlab.graphics.shapes import Drawing, Line, PolyLine, String, Group
+from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, String, Group
 import calendar
 import copy
 from django.core.files.base import ContentFile
@@ -144,17 +146,21 @@ from rest_framework.views import APIView
 from drf_yasg.utils import swagger_auto_schema
 from django.db.models import Exists, OuterRef
 from .report_calories import update_nutrition_ai_report_for_profile,calculate_monthly_nutrition_stats
+from .report_medications import calculate_monthly_medication_stats
+from .profile_time import get_profile_timezone
+from .calorie_portions import edit_food_portions
+from .pdf_localization import normalize_pdf_language, pdf_label, pdf_translator
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from django.contrib.auth.models import User
 from rest_framework.authtoken.models import Token
 from rest_framework.authentication import TokenAuthentication
-from .models import Profile,Quest,Categories_Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Check_Drugs,Daily_check,Rentgen_Image,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,PetRentgen,PetRentgen_Image,PetDaily_check,PetCalories,Notification_drugs,NutritionGoal,Test,Notification,NutritionGoalPet,Notification_Pet_drugs,Tests_Pet,BloodPressure,PetShare,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent,CaloriesReportProfile
+from .models import Profile,Quest,Categories_Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Check_Drugs,Daily_check,Rentgen_Image,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,PetRentgen,PetRentgen_Image,PetDaily_check,PetCalories,Notification_drugs,NutritionGoal,Test,Notification,NutritionGoalPet,Notification_Pet_drugs,Tests_Pet,BloodPressure,PetShare,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent
 from django.db.models.functions import ExtractYear,TruncDate
 from django.utils.timezone import now
 import time
-from .prompt import chat_system,crash_test,lifestyle_test,symptoms_test,lestnica_test,breath_test,genchi_test,ruffier_test,kotova_test,martinet_test,cooper_test,chat_update,daily_check,rentgen,get_health_scale_pet,lifestyle_test_dog,habit_test_dog,emotion_test_dog,emotion_test_cat,sleep_test_cat,apetit_test_cat,povidenie_test_grizuna,apetit_test_grizuna,forma_test_grizuna,calories,petrentgen,petdaily_check,pet_calories,chat_update_pet,chat_system_pet,calories_edit,testadmin,calories_pet_edit,blood_pressure_test,life_expectancy,single_pressure_analysis,detect_context,evaluate_food_healthiness,critical_analysis_ai,get_full_men_health_analysis,get_female_health_analysis,get_main_avatar_url,get_child_health_analysis,translate_text_on_the_fly
+from .prompt import chat_system,crash_test,lifestyle_test,symptoms_test,lestnica_test,breath_test,genchi_test,ruffier_test,kotova_test,martinet_test,cooper_test,chat_update,daily_check,rentgen,get_health_scale_pet,lifestyle_test_dog,habit_test_dog,emotion_test_dog,emotion_test_cat,sleep_test_cat,apetit_test_cat,povidenie_test_grizuna,apetit_test_grizuna,forma_test_grizuna,calories,petrentgen,petdaily_check,pet_calories,chat_update_pet,chat_system_pet,calories_edit,testadmin,calories_pet_edit,blood_pressure_test,life_expectancy,single_pressure_analysis,detect_context,evaluate_food_healthiness,critical_analysis_ai,get_full_men_health_analysis,get_female_health_analysis,get_main_avatar_url,get_child_health_analysis
 from .tools import nutrition_chat_system
 from django.utils.timezone import localtime, now
 from django.shortcuts import get_object_or_404
@@ -1237,33 +1243,28 @@ class ChatAPIViewQuestion(APIView):
 
 def update_system_chat(f):
     def wrapper(self, request, *args, **kwargs):
-        message = f(self, request, *args, **kwargs)
-
-        # Проверяем флаг, выставленный во View (из detect_context)
-        should_update = getattr(request, 'should_update_health', False)
-        #print(should_update)
-
-        if should_update and message.status_code == 200 and 'message' in message.data:
-            profile = request.user.profile
-            user_message = message.data['message']
+        response = f(self, request, *args, **kwargs)
+        user_message = getattr(request, 'health_update_message', None)
+        if user_message and response.status_code == status.HTTP_200_OK:
+            profile_id = request.user.profile.pk
 
             def update():
-                # 1. Снимаем глубокую копию ТЕКУЩЕГО состояния ДО обновления
-                previous_state = copy.deepcopy(profile.health_system or {})
-
-                # 2. Получаем обновленные данные от GPT
-                update_health = chat_update(previous_state, user_message)
-
-                # 3. Фиксируем состояния в БД
-                profile.previous_health_system = previous_state
-                profile.health_system = update_health
-
-                # Сохраняем обновленные поля в модель
-                profile.save(update_fields=['health_system', 'previous_health_system'])
+                try:
+                    profile = Profile.objects.get(pk=profile_id)
+                    previous_state = copy.deepcopy(profile.health_system or {})
+                    profile.health_system = chat_update(previous_state, user_message)
+                    profile.previous_health_system = previous_state
+                    profile.save(update_fields=['health_system', 'previous_health_system'])
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        'Could not update health scales for profile %s (%s)', profile_id, type(error).__name__,
+                    )
+                finally:
+                    db.connections.close_all()
 
             Thread(target=update).start()
 
-        return message
+        return response
 
     return wrapper
 
@@ -1294,7 +1295,7 @@ class ChatAPIView(APIView):
             history = get_chat_history(profile)
             sections = detect_context(message)
 
-            request.should_update_health = "health_update" in sections
+            request.health_update_message = message if 'health_update' in sections else None
 
 
 
@@ -2029,7 +2030,9 @@ class DrugsAPiView(APIView):
     def post(self,request):
         serializer = self.serializer_class(data=request.data)
         if serializer.is_valid():
-            drug_instance = serializer.save(profile=request.user.profile)
+            profile = request.user.profile
+            today = timezone.localdate(timezone=get_profile_timezone(profile))
+            drug_instance = serializer.save(profile=profile, created_at=today)
 
             return Response({
                 'message': 'Saved drug',
@@ -2451,7 +2454,7 @@ class DrugsAPIListView(APIView):
 
 
         profile = request.user.profile
-        today = localtime(now()).date()
+        today = timezone.localdate(timezone=get_profile_timezone(profile))
         query = Drugs.objects.filter(profile=profile).prefetch_related(
             Prefetch(
                 'notifications_drugs',  # Убедись, что в модели Drugs это имя в related_name
@@ -2598,8 +2601,8 @@ class DrugCheckbyDayView(APIView):
 
 
     def post(self, request, notification_id):
-        today = localtime(now()).date()
         profile = request.user.profile
+        today = timezone.localdate(timezone=get_profile_timezone(profile))
 
         notification = get_object_or_404(
             Notification_drugs,
@@ -3286,12 +3289,12 @@ class CaroiesView(APIView):
         if serializer.is_valid():
             profile = request.user.profile
             test=calories(serializer.validated_data['photo'])
-            if test.get('detail'):
-                cal=Calories.objects.create(profile=profile, detail=test.get('detail', []), total=test.get('total', []),
-                                        images=serializer.validated_data['photo'],water_intake=test.get('water_intake'))
-
-
-
+            if not test.get('detail'):
+                return Response({'message': test.get('message', 'Еда на фото не распознана.')}, status=status.HTTP_400_BAD_REQUEST)
+            cal = Calories.objects.create(
+                profile=profile, detail=test['detail'], total=test.get('total', {}),
+                images=serializer.validated_data['photo'], water_intake=test.get('water_intake') or 0,
+            )
 
             return Response(
                 {   'id':cal.id,
@@ -3300,28 +3303,25 @@ class CaroiesView(APIView):
 
         return Response({'message': 'Invalid form data'}, status=status.HTTP_400_BAD_REQUEST)
 
-    @update_system
     def patch(self, request, id):
         profile = request.user.profile
-        cal_record = get_object_or_404(Calories, id=id, profile=profile)
+        with transaction.atomic():
+            cal_record = get_object_or_404(Calories.objects.select_for_update(), id=id, profile=profile)
+            if cal_record.saved:
+                return Response({'id': cal_record.pk, 'message': cal_record.detail}, status=status.HTTP_200_OK)
+            return self._save_result(request, profile, cal_record)
 
-        # Вызываем вынесенную функцию
+    @update_system
+    def _save_result(self, request, profile, cal_record):
         food_type = evaluate_food_healthiness(cal_record.detail)
-
-        # Меняем проценты, отталкиваясь от ТЕКУЩЕГО значения в ПРОФИЛЕ
-        if food_type == "good":
+        cal_record.saved = True
+        cal_record.save(update_fields=['saved'])
+        if food_type == 'good':
             profile.food_percentage = min(profile.food_percentage + 10, 100)
         else:
             profile.food_percentage = max(profile.food_percentage - 10, 0)
-
-        cal_record.saved = True
-        cal_record.save(update_fields=['saved'])
-
-        # Сохраняем профиль (декоратор @update_system поймает это изменение)
         profile.save(update_fields=['food_percentage'])
-        update_nutrition_ai_report_for_profile(profile)
-
-        return Response({'message': cal_record.detail}, status=status.HTTP_200_OK)
+        return Response({'id': cal_record.pk, 'message': cal_record.detail}, status=status.HTTP_200_OK)
 
 
 class CaroiesListView(APIView):
@@ -3350,6 +3350,7 @@ class CaroiesListView(APIView):
 
         for item in query:
             dic[item.created_at]['meals'].append({
+                'id': item.pk,
                 'detail': item.detail,
                 'total': item.total
             })
@@ -3522,7 +3523,7 @@ class CaloriesEdit(APIView):
         profile = request.user.profile
         record_id = request.query_params.get('id')
         if record_id:
-            cal = get_object_or_404(Calories, pk=record_id, profile=profile, saved=True)
+            cal = get_object_or_404(Calories, pk=record_id, profile=profile)
         else:
             cal = Calories.objects.filter(profile=profile, saved=True).last()
         serializer = self.serializer_class(cal)
@@ -3536,9 +3537,8 @@ class CaloriesEdit(APIView):
         profile = request.user.profile
         record_id = request.data.get('id') or request.query_params.get('id')
 
-        # Ищем именно среди сохраненных (saved=True)
         if record_id:
-            cal = get_object_or_404(Calories, pk=record_id, profile=profile, saved=True)
+            cal = get_object_or_404(Calories, pk=record_id, profile=profile)
         else:
             cal = Calories.objects.filter(profile=profile, saved=True).last()
 
@@ -3548,9 +3548,23 @@ class CaloriesEdit(APIView):
         serializer = self.serializer_class(data=request.data)
         if serializer.is_valid():
             user_input = serializer.validated_data.get('message', '')
-            active_details = serializer.validated_data.get('current_details', cal.detail)
+            current_details = serializer.validated_data.get('current_details')
+            previous_details = cal.detail or []
+            test = None
+            if current_details is not None:
+                try:
+                    test = edit_food_portions(previous_details, current_details, cal.water_intake)
+                except (ValueError, TypeError):
+                    # Older entries can lack usable per-portion nutrition values.
+                    pass
 
-            test = calories_edit(user_input, cal.detail, active_details)
+            if test is None:
+                try:
+                    active_details = previous_details if current_details is None else current_details
+                    test = calories_edit(user_input, previous_details, active_details)
+                except Exception:
+                    logging.getLogger(__name__).exception('Failed to edit calorie record %s', cal.pk)
+                    return Response({'message': 'Не удалось пересчитать данные о питании.'}, status=status.HTTP_502_BAD_GATEWAY)
 
             if test.get('detail') is not None:
                 cal.detail = test.get('detail', [])
@@ -3561,13 +3575,15 @@ class CaloriesEdit(APIView):
                 cal.save(update_fields=['detail', 'total', 'water_intake'])
 
                 return Response({
+                    'id': cal.pk,
                     'message': test.get('message', ''),
                     'detail': cal.detail,
                     'total': cal.total,
                     'water_intake': cal.water_intake
                 }, status=status.HTTP_200_OK)
 
-            return Response({'message': test.get('message', 'Error analyzing data')}, status=200)
+            error_status = status.HTTP_422_UNPROCESSABLE_ENTITY if current_details is not None else status.HTTP_200_OK
+            return Response({'message': test.get('message', 'Не удалось пересчитать данные о питании.')}, status=error_status)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -3771,10 +3787,11 @@ class CaloriesChatView(APIView):
     )
     @translate_api_response(fields=['detail.еда'])
     def get(self,request):
-        profile=request.user.profile
-        today = localtime(now()).date()
-        three_days_ago = today - timedelta(days=2)
-        query=Calories.objects.filter(profile=profile,created_at__gte=three_days_ago).order_by('created_at')
+        profile = request.user.profile
+        profile_tz = get_profile_timezone(profile)
+        today = timezone.localdate(timezone=profile_tz)
+        start = datetime.combine(today - timedelta(days=2), datetime.min.time(), tzinfo=profile_tz)
+        query = Calories.objects.filter(profile=profile, created_at__gte=start).order_by('created_at')
         serializer=CaloriesChatSer(query,many=True)
 
         return Response(serializer.data,status=status.HTTP_200_OK)
@@ -5425,10 +5442,10 @@ def _run_avatar_generation(profile_id):
 
     try:
         profile = Profile.objects.get(id=profile_id)
-        generate_avatars_for_profile(profile)
-    except Exception as e:
-        # Здесь логируем ошибку при необходимости
-        pass
+        if not generate_avatars_for_profile(profile):
+            logging.getLogger(__name__).warning('No avatars generated for profile %s', profile_id)
+    except Exception:
+        logging.getLogger(__name__).exception('Failed to generate avatars for profile %s', profile_id)
     finally:
         # Обязательно закрываем соединения с БД в фоновом потоке
         db.connections.close_all()
@@ -5682,7 +5699,7 @@ def calculate_next_measurement_date(birth_date: date, last_measurement_date: dat
 
     # 3–12 месяцев (от полных 3 месяцев до наступления полного 1 года) — каждые 14 дней
     elif full_years < 1:
-        return last_measurement_date + relativedelta(days=14)
+        return last_measurement_date + relativedelta(days=14) #asd
 
     # 1–3 года (от 1 года до наступления полных 3 лет) — 1 раз в месяц
     # relativedelta(months=1) для 31.01.2027 сам вернёт 28.02.2027 (а в 2028 — 29.02.2028)
@@ -5957,8 +5974,9 @@ else:
     FONT_NAME_BOLD = 'Helvetica-Bold'
 
 class MedAvatarNumberedCanvas(pdf_canvas.Canvas):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, report_language='ru', **kwargs):
         super().__init__(*args, **kwargs)
+        self._report_language = report_language
         self._saved_page_states = []
 
     def showPage(self):
@@ -6003,7 +6021,8 @@ class MedAvatarNumberedCanvas(pdf_canvas.Canvas):
         # 2. Номер страницы по центру в самом низу: "стр 2/4"
         self.setFont(FONT_NAME, 9)
         self.setFillColor(colors.HexColor('#0F172A'))
-        self.drawCentredString(center_x, 22, f"стр {self._pageNumber}/{page_count}")
+        page_label = pdf_label('стр', self._report_language)
+        self.drawCentredString(center_x, 22, f'{page_label} {self._pageNumber}/{page_count}')
 
         self.restoreState()
 
@@ -6042,7 +6061,7 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
     line_color = colors.HexColor('#3B82F6')
     text_color = colors.HexColor('#334155')
 
-    max_pct = max(percentages_list) if percentages_list else 100.0
+    max_pct = max((pct for pct in percentages_list if pct is not None), default=100.0)
     if allow_over_100 and max_pct > 100.0:
         max_scale = int(math.ceil(max_pct / 20.0) * 20)
         step_pct = 20 if max_scale <= 200 else 50
@@ -6064,13 +6083,17 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
 
     num_days = len(dates_list)
     step_x = chart_w / max(num_days - 1, 1)
-    points = []
+    segments = [[]]
 
     for idx, (d, pct) in enumerate(zip(dates_list, percentages_list)):
-        val = pct if allow_over_100 else min(pct, 100.0)
         x_pos = chart_x + idx * step_x
-        y_pos = chart_y + (val / float(max_scale)) * chart_h
-        points.extend([x_pos, y_pos])
+        if pct is None:
+            if segments[-1]:
+                segments.append([])
+        else:
+            val = pct if allow_over_100 else min(pct, 100.0)
+            y_pos = chart_y + (val / float(max_scale)) * chart_h
+            segments[-1].extend([x_pos, y_pos])
 
         drawing.add(Line(
             x_pos, chart_y, x_pos, chart_y + chart_h,
@@ -6087,8 +6110,11 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
     drawing.add(Line(chart_x, chart_y, chart_x, chart_y + chart_h, strokeColor=axis_color, strokeWidth=1))
     drawing.add(Line(chart_x, chart_y, chart_x + chart_w, chart_y, strokeColor=axis_color, strokeWidth=1))
 
-    if len(points) >= 4:
-        drawing.add(PolyLine(points, strokeColor=line_color, strokeWidth=1.5))
+    for points in segments:
+        if len(points) >= 4:
+            drawing.add(PolyLine(points, strokeColor=line_color, strokeWidth=1.5))
+        elif points:
+            drawing.add(Circle(*points, r=2, fillColor=line_color, strokeColor=None))
 
     return drawing
 class DownloadPDFReportAPIView(APIView):
@@ -6323,7 +6349,7 @@ class DownloadPDFReportAPIView(APIView):
         elements.append(Paragraph(t("Режим и поведение (по датам)"), section_heading))
         elements.append(regime_table)
 
-        doc.build(elements, canvasmaker=MedAvatarNumberedCanvas)
+        doc.build(elements, canvasmaker=partial(MedAvatarNumberedCanvas, report_language=lang))
         pdf_bytes = buffer.getvalue()
         buffer.seek(0)
 
@@ -6704,7 +6730,7 @@ class DownloadIllnessReportPDFAPIView(APIView):
                         f"{t('Не удалось отобразить вложение')} ({att['raw_filename']}).", cell_body_style
                     ))
 
-        doc.build(elements, canvasmaker=MedAvatarNumberedCanvas)
+        doc.build(elements, canvasmaker=partial(MedAvatarNumberedCanvas, report_language=lang))
         pdf_bytes = buffer.getvalue()
         buffer.seek(0)
 
@@ -6911,25 +6937,33 @@ class AddVaccineReactionAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 def pdf_t(text: str, lang: str = "ru") -> str:
-    """Переводит текст для PDF с кэшированием на 30 дней, если выбран не русский язык."""
-    if not text or lang == "ru":
-        return str(text) if text is not None else ""
-    text_str = str(text)
-    h = hashlib.md5(f"pdf_{text_str}_{lang}".encode("utf-8")).hexdigest()
-    cache_key = f"pdf_trans_{h}"
-    cached = cache.get(cache_key)
-    if cached:
-        return cached
-    translated = translate_text_on_the_fly(text_str, lang)
-    cache.set(cache_key, translated, timeout=60 * 60 * 24 * 30)
-    return translated
+    return pdf_translator(lang, [text])(text, fallback=text)
+
+
 def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
-    """
-    Единый PDF-отчёт пользователя (4 раздела) с поддержкой языка (ru / en),
-    актуальным пересчётом ИИ-текста, шкалой >100% и учётом времени приёма лекарств.
-    """
-    def t(s):
-        return pdf_t(s, lang)
+    """Build the four-section report in Russian, English or Uzbek."""
+    lang = normalize_pdf_language(lang)
+    report_at = now()
+    collected_data = collect_all_user_health_data(profile)
+    p_table = collected_data['personal_table']
+    analyses = collected_data['analyses']
+    report_scales_obj = get_or_update_scales_summary_report(profile, collected_data=collected_data)
+    stats = calculate_monthly_nutrition_stats(profile, report_at)
+    nutrition_report = update_nutrition_ai_report_for_profile(profile, stats) if stats else None
+    diet_text = nutrition_report.diet_report if nutrition_report else None
+    rec_text = nutrition_report.general_recommendations if nutrition_report else None
+    medication_stats = calculate_monthly_medication_stats(profile, report_at)
+
+    t = pdf_translator(lang, [
+        *(p_table[key] for key in ('gender', 'age', 'height_weight', 'bmi', 'smoking', 'chronic_diseases', 'drugs')),
+        *(item[key] for item in analyses for key in ('title', 'result')),
+        report_scales_obj.brief_summary, report_scales_obj.dynamics_analysis,
+        report_scales_obj.norms_comparison, report_scales_obj.personal_recommendations,
+        diet_text, rec_text,
+    ])
+
+    def paragraph(text, style):
+        return Paragraph(escape(str(text)), style)
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -6980,19 +7014,15 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     # --------------------------------------------------------------------------
     # РАЗДЕЛ 1: ОБЩЕЕ СОСТОЯНИЕ ЗДОРОВЬЯ
     # --------------------------------------------------------------------------
-    collected_data = collect_all_user_health_data(profile)
-    p_table = collected_data["personal_table"]
-    analyses = collected_data["analyses"]
-
-    elements.append(Paragraph(t("Общее состояние здоровья"), title_style))
-    elements.append(Paragraph(subtitle_text, subtitle_style))
-    elements.append(Paragraph(t("Персональные данные"), section_style))
+    elements.append(paragraph(t("Общее состояние здоровья"), title_style))
+    elements.append(paragraph(subtitle_text, subtitle_style))
+    elements.append(paragraph(t("Персональные данные"), section_style))
 
     table1_data = [
-        [Paragraph(t("Имя Фамилия Отчество"), cell_style), Paragraph(p_table["full_name"], cell_style)],
-        [Paragraph(t("Пол"), cell_style), Paragraph(t(p_table["gender"]), cell_style)],
-        [Paragraph(t("Возраст"), cell_style), Paragraph(t(p_table["age"]), cell_style)],
-        [Paragraph(t("Рост / Вес"), cell_style), Paragraph(t(p_table["height_weight"]), cell_style)],
+        [paragraph(t("Имя Фамилия Отчество"), cell_style), paragraph(t(p_table['full_name'], fallback=p_table['full_name']), cell_style)],
+        [paragraph(t("Пол"), cell_style), paragraph(t(p_table["gender"]), cell_style)],
+        [paragraph(t("Возраст"), cell_style), paragraph(t(p_table['age'], fallback=p_table['age'].split()[0]), cell_style)],
+        [paragraph(t("Рост / Вес"), cell_style), paragraph(t(p_table['height_weight'], fallback=p_table['height_weight'].replace(' см', ' cm').replace(' кг', ' kg')), cell_style)],
     ]
     t1 = Table(table1_data, colWidths=[240, 275])
     t1.setStyle(TableStyle([
@@ -7005,12 +7035,12 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     elements.append(Spacer(1, 10))
 
     table2_data = [
-        [Paragraph(t("ИМТ"), cell_style), Paragraph(t(p_table["bmi"]), cell_style)],
-        [Paragraph(t("Индекс курения"), cell_style), Paragraph(t(p_table["smoking"]), cell_style)],
-        [Paragraph(t("Хронические неинфекционные заболевания"), cell_style), Paragraph(t(p_table["chronic_diseases"]), cell_style)],
-        [Paragraph(t("Приём лекарств"), cell_style), Paragraph(t(p_table["drugs"]), cell_style)],
-        [Paragraph(t("Группа крови и резус-фактор"), cell_style), Paragraph(t(p_table["blood_group"]), cell_style)],
-        [Paragraph(t("Место проживания"), cell_style), Paragraph(t(p_table["place_of_residence"]), cell_style)],
+        [paragraph(t("ИМТ"), cell_style), paragraph(t(p_table['bmi'], fallback=p_table['bmi'].partition(' — ')[0]), cell_style)],
+        [paragraph(t("Индекс курения"), cell_style), paragraph(t(p_table["smoking"]), cell_style)],
+        [paragraph(t("Хронические неинфекционные заболевания"), cell_style), paragraph(t(p_table["chronic_diseases"]), cell_style)],
+        [paragraph(t("Приём лекарств"), cell_style), paragraph(t(p_table["drugs"]), cell_style)],
+        [paragraph(t("Группа крови и резус-фактор"), cell_style), paragraph(t(p_table['blood_group'], fallback=p_table['blood_group']), cell_style)],
+        [paragraph(t("Место проживания"), cell_style), paragraph(t(p_table['place_of_residence'], fallback=p_table['place_of_residence']), cell_style)],
     ]
     t2 = Table(table2_data, colWidths=[240, 275])
     t2.setStyle(TableStyle([
@@ -7022,15 +7052,15 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     elements.append(t2)
     elements.append(Spacer(1, 12))
 
-    elements.append(Paragraph(t("Пройденные анализы"), section_style))
+    elements.append(paragraph(t("Пройденные анализы"), section_style))
     analyses_rows = [
-        [Paragraph(t(item["title"]), cell_style), Paragraph(t(item["result"]), cell_style)]
+        [paragraph(t(item["title"]), cell_style), paragraph(t(item["result"]), cell_style)]
         for item in analyses
     ]
     if not analyses_rows:
         analyses_rows.append([
-            Paragraph(t("Анализы не добавлены"), cell_style),
-            Paragraph(t("В разделе «Анализы» отсутствуют загруженные данные"), cell_style)
+            paragraph(t("Анализы не добавлены"), cell_style),
+            paragraph(t("В разделе «Анализы» отсутствуют загруженные данные"), cell_style)
         ])
 
     t3 = Table(analyses_rows, colWidths=[180, 335], splitByRow=1)
@@ -7046,76 +7076,61 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     # РАЗДЕЛ 2: СВОДКА СОСТОЯНИЯ ЗДОРОВЬЯ НА ОСНОВЕ ВСЕХ ШКАЛ
     # --------------------------------------------------------------------------
     elements.append(PageBreak())
-    report_scales_obj = get_or_update_scales_summary_report(profile)
+    elements.append(paragraph(t("Сводка состояния здоровья на основе всех шкал"), title_style))
+    elements.append(paragraph(subtitle_text, subtitle_style))
 
-    elements.append(Paragraph(t("Сводка состояния здоровья на основе всех шкал"), title_style))
-    elements.append(Paragraph(subtitle_text, subtitle_style))
+    elements.append(paragraph(t("Краткий отчет по здоровью"), section_style))
+    elements.append(paragraph(t(report_scales_obj.brief_summary or "Данные не указаны"), body_text_style))
 
-    elements.append(Paragraph(t("Краткий отчет по здоровью"), section_style))
-    elements.append(Paragraph(t(report_scales_obj.brief_summary or "Данные не указаны"), body_text_style))
+    elements.append(paragraph(t("Анализ динамики здоровья"), section_style))
+    elements.append(paragraph(t(report_scales_obj.dynamics_analysis or "Данные не указаны"), body_text_style))
 
-    elements.append(Paragraph(t("Анализ динамики здоровья"), section_style))
-    elements.append(Paragraph(t(report_scales_obj.dynamics_analysis or "Данные не указаны"), body_text_style))
+    elements.append(paragraph(t("Сравнение с нормами по возрасту и полу"), section_style))
+    elements.append(paragraph(t(report_scales_obj.norms_comparison or "Данные не указаны"), body_text_style))
 
-    elements.append(Paragraph(t("Сравнение с нормами по возрасту и полу"), section_style))
-    elements.append(Paragraph(t(report_scales_obj.norms_comparison or "Данные не указаны"), body_text_style))
-
-    elements.append(Paragraph(t("Краткие персональные рекомендации"), section_style))
-    elements.append(Paragraph(t(report_scales_obj.personal_recommendations or "Данные не указаны"), body_text_style))
+    elements.append(paragraph(t("Краткие персональные рекомендации"), section_style))
+    elements.append(paragraph(t(report_scales_obj.personal_recommendations or "Данные не указаны"), body_text_style))
 
     # --------------------------------------------------------------------------
     # РАЗДЕЛ 3: РЕЖИМ ПИТАНИЯ (Правки 2, 4, 5, 7, 8)
     # --------------------------------------------------------------------------
     elements.append(PageBreak())
-    profile.refresh_from_db()
-    stats = calculate_monthly_nutrition_stats(profile)
-
-    elements.append(Paragraph(t("Режим питания (последний месяц)"), title_style))
-    elements.append(Paragraph(subtitle_text, subtitle_style))
+    elements.append(paragraph(t("Режим питания (последний месяц)"), title_style))
+    elements.append(paragraph(subtitle_text, subtitle_style))
 
     if not stats:
-        elements.append(Paragraph(t("Данные о питании за выбранный период отсутствуют"), empty_style))
+        elements.append(paragraph(t("Данные о питании за выбранный период отсутствуют"), empty_style))
     else:
-        today_dt = localtime(now()).date()
-        start_30_dt = today_dt - timedelta(days=29)
-        cal_qs_30 = Calories.objects.filter(
-            profile=profile, saved=True, created_at__date__range=(start_30_dt, today_dt)
-        )
-        distinct_days_count = cal_qs_30.annotate(d=TruncDate('created_at')).values('d').distinct().count()
-        total_water_30 = sum(float(c.water_intake or 0.0) for c in cal_qs_30)
-        if distinct_days_count > 0:
-            stats["averages"]["water_liters"] = round(total_water_30 / distinct_days_count, 2)
-
-        goal_obj = NutritionGoal.objects.filter(profile=profile).first()
-        has_active_goal = bool(goal_obj and getattr(goal_obj, 'calories', 0) and goal_obj.calories > 0)
-        stats["has_goal"] = has_active_goal
-
-        if has_active_goal:
-            elements.append(Paragraph(t("График выполнения нормы питания"), section_style))
+        if any(pct is not None for pct in stats['percentages_list']):
+            elements.append(paragraph(t("График выполнения нормы питания"), section_style))
             elements.append(
                 build_medication_chart(stats["dates_list"], stats["percentages_list"], allow_over_100=True)
             )
             elements.append(Spacer(1, 10))
 
-        elements.append(Paragraph(t("Статистика"), section_style))
+        elements.append(paragraph(t("Статистика"), section_style))
         avg = stats["averages"]
-        meals_str = t(f"{str(avg['meals_per_day']).replace('.', ',')} раза в день")
-        water_str = t(f"{str(avg['water_liters']).replace('.', ',')} л")
+        meal_value = str(avg['meals_per_day'])
+        if lang != 'en':
+            meal_value = meal_value.replace('.', ',')
+        meals_str = t('{value} раза в день', value=meal_value)
+        water_str = f"{avg['water_liters']:.2f}".replace('.', ',' if lang in ('ru', 'uz') else '.')
+        water_str += ' л' if lang == 'ru' else ' L'
 
         table_data = [
-            [Paragraph(t("Частота приёмов пищи"), cell_style), "", Paragraph(meals_str, cell_style), ""],
-            [Paragraph(t("Средняя пищевая ценность в день"), cell_center_bold), "", "", ""],
+            [paragraph(t("Частота приёмов пищи"), cell_style), "", paragraph(meals_str, cell_style), ""],
+            [paragraph(t("Средняя пищевая ценность в день"), cell_center_bold), "", "", ""],
             [
-                Paragraph(t("Калории"), cell_style), Paragraph(t(f"{avg['calories']} ккал"), cell_right),
-                Paragraph(t("Потребление воды"), cell_style), Paragraph(water_str, cell_right),
+                paragraph(t("Калории"), cell_style), paragraph(t('{value} ккал', value=avg['calories']), cell_right),
+                paragraph(t("Потребление воды"), cell_style), paragraph(water_str, cell_right),
             ],
             [
-                Paragraph(t("Углеводы"), cell_style), Paragraph(t(f"{avg['carbs']} г"), cell_right),
-                Paragraph(t("Белки"), cell_style), Paragraph(t(f"{avg['proteins']} г"), cell_right),
+                paragraph(t("Углеводы"), cell_style), paragraph(t('{value} г', value=avg['carbs']), cell_right),
+                paragraph(t("Белки"), cell_style), paragraph(t('{value} г', value=avg['proteins']), cell_right),
             ],
             [
-                Paragraph(t("Клетчатка"), cell_style), Paragraph(t(f"{avg['fiber']} г"), cell_right),
-                Paragraph(t("Жиры"), cell_style), Paragraph(t(f"{avg['fats']} г"), cell_right),
+                paragraph(t("Клетчатка"), cell_style), paragraph(t('{value} г', value=avg['fiber']), cell_right),
+                paragraph(t("Жиры"), cell_style), paragraph(t('{value} г', value=avg['fats']), cell_right),
             ],
         ]
 
@@ -7130,118 +7145,37 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         elements.append(stats_table)
         elements.append(Spacer(1, 10))
 
-        # Обновляем ИИ-анализ при каждой выгрузке по актуальным данным таблицы и цели
-        # try:
-        #     update_nutrition_ai_report_for_profile(profile)
-        # except Exception as e:
-        #     print(f"Nutrition AI report update error: {e}")
-
-        report_obj = CaloriesReportProfile.objects.filter(profile=profile).first()
-        diet_text = (
-            report_obj.diet_report
-            if (report_obj and report_obj.diet_report)
-            else f"За выбранный период средняя калорийность рациона составила {avg['calories']} ккал в день."
+        diet_fallback = t(
+            'За выбранный период средняя калорийность рациона составила {value} ккал в день.',
+            value=avg['calories'],
         )
-        rec_text = (
-            report_obj.general_recommendations
-            if (report_obj and report_obj.general_recommendations)
-            else "Сохранять регулярный режим питания, равномерно распределять приёмы пищи в течение дня и контролировать количество воды."
+        rec_fallback = t(
+            'Сохранять регулярный режим питания, равномерно распределять приёмы пищи в течение дня и контролировать количество воды.'
         )
 
-        elements.append(Paragraph(t("Отчёт о вредности/полезности рациона"), section_style))
-        elements.append(Paragraph(t(diet_text), body_text_style))
+        elements.append(paragraph(t("Отчёт о вредности/полезности рациона"), section_style))
+        water_summary = f"{t('Среднее потребление воды за день')} — {water_str}."
+        diet_summary = t(diet_text, fallback=diet_fallback) if diet_text else diet_fallback
+        elements.append(paragraph(f'{diet_summary} {water_summary}', body_text_style))
 
-        elements.append(Paragraph(t("Общие рекомендации"), section_style))
-        elements.append(Paragraph(t(rec_text), body_text_style))
+        elements.append(paragraph(t("Общие рекомендации"), section_style))
+        elements.append(paragraph(t(rec_text, fallback=rec_fallback) if rec_text else rec_fallback, body_text_style))
 
     # --------------------------------------------------------------------------
     # РАЗДЕЛ 4: РЕЖИМ ПРИЁМА ЛЕКАРСТВ (Правки 1 и 7)
     # --------------------------------------------------------------------------
     elements.append(PageBreak())
-    drugs_qs = Drugs.objects.filter(profile=profile).prefetch_related('notifications_drugs')
+    elements.append(paragraph(t("Режим приёма лекарств (последний месяц)"), title_style))
+    elements.append(paragraph(subtitle_text, subtitle_style))
 
-    elements.append(Paragraph(t("Режим приёма лекарств (последний месяц)"), title_style))
-    elements.append(Paragraph(subtitle_text, subtitle_style))
-
-    if not drugs_qs.exists():
-        elements.append(Paragraph(t("Данные о приёме лекарств отсутствуют"), empty_style))
+    if medication_stats is None:
+        elements.append(paragraph(t("Данные о приёме лекарств отсутствуют"), empty_style))
     else:
-        now_local = localtime(now())
-        today = now_local.date()
-        current_time = now_local.time()
-        start_date = today - timedelta(days=29)
-        dates_list = [start_date + timedelta(days=i) for i in range(30)]
-
-        checks_qs = Check_Drugs.objects.filter(
-            notification__drugs__profile=profile,
-            date__range=(start_date, today),
-            is_taken=True
-        )
-        taken_by_date = defaultdict(int)
-        for chk in checks_qs:
-            taken_by_date[chk.date] += 1
-
-        import re
-        from datetime import datetime as dt_cls, time as time_cls
-
-        def _to_time(val):
-            if isinstance(val, time_cls):
-                return val
-            if isinstance(val, str):
-                match = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', val)
-                if match:
-                    s = match.group(1)
-                    for fmt in ("%H:%M:%S", "%H:%M"):
-                        try:
-                            return dt_cls.strptime(s, fmt).time()
-                        except ValueError:
-                            continue
-            return None
-
-        drug_schedule_info = []
-        for drug in drugs_qs:
-            notifs = list(drug.notifications_drugs.all())
-            notif_times = []
-            for n in notifs:
-                raw_t = getattr(n, 'time', None) or getattr(n, 'notification_time', None)
-                parsed_t = _to_time(raw_t)
-                if parsed_t is not None:
-                    notif_times.append(parsed_t)
-
-            daily_intakes = len(notifs) if notifs else max(int(drug.time_day or 1), 1)
-            duration_days = max(int(drug.day or 1), 1)
-            d_start = drug.created_at.date() if hasattr(drug.created_at, 'date') else drug.created_at
-            d_end = d_start + timedelta(days=duration_days)
-            drug_schedule_info.append((d_start, d_end, daily_intakes, notif_times))
-
-        percentages_list = []
-        total_planned = 0
-        total_taken = 0
-        missed_days_count = 0
-
-        for d in dates_list:
-            planned_for_day = 0
-            for d_start, d_end, daily_intakes, notif_times in drug_schedule_info:
-                if d_start <= d < d_end and d <= today:
-                    if d < today:
-                        planned_for_day += daily_intakes
-                    else:
-                        planned_for_day += (
-                            sum(1 for tm in notif_times if tm <= current_time)
-                            if notif_times else daily_intakes
-                        )
-
-            if planned_for_day > 0:
-                taken_for_day = min(taken_by_date.get(d, 0), planned_for_day)
-                total_planned += planned_for_day
-                total_taken += taken_for_day
-                if taken_for_day < planned_for_day:
-                    missed_days_count += 1
-                day_pct = round((taken_for_day / planned_for_day) * 100, 1)
-            else:
-                day_pct = 0.0
-
-            percentages_list.append(day_pct)
+        dates_list = medication_stats['dates_list']
+        percentages_list = medication_stats['percentages_list']
+        total_planned = medication_stats['total_planned']
+        total_taken = medication_stats['total_taken']
+        missed_days_count = medication_stats['missed_days_count']
 
         missed_intakes = max(total_planned - total_taken, 0)
         if total_planned > 0:
@@ -7253,23 +7187,29 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
                 "высокая регулярность" if score_10 >= 8
                 else ("средняя регулярность" if score_10 >= 5 else "низкая регулярность")
             )
-            regularity_str = f"{str(regularity_pct).replace('.', ',')}%"
-            score_str = t(f"{score_10} из 10 — {score_label}")
+            regularity_value = str(regularity_pct)
+            if lang != 'en':
+                regularity_value = regularity_value.replace('.', ',')
+            regularity_str = f'{regularity_value}%'
+            score_str = t('{value} из 10 — {label}', value=score_10, label=t(score_label))
         else:
             regularity_str = "—"
             score_str = t("Нет приёмов, время которых уже наступило")
 
-        misses_str = t(f"{missed_intakes} из {total_planned} запланированных приёмов ({missed_days_count} дн.)")
+        misses_str = t(
+            '{missed} из {total} запланированных приёмов ({days} дн.)',
+            missed=missed_intakes, total=total_planned, days=missed_days_count,
+        )
 
-        elements.append(Paragraph(t("График приема лекарств"), section_style))
+        elements.append(paragraph(t("График приема лекарств"), section_style))
         elements.append(build_medication_chart(dates_list, percentages_list, allow_over_100=False))
         elements.append(Spacer(1, 15))
 
-        elements.append(Paragraph(t("Статистика"), section_style))
+        elements.append(paragraph(t("Статистика"), section_style))
         stats_data = [
-            [Paragraph(t("Пропуски"), cell_style), Paragraph(misses_str, cell_style)],
-            [Paragraph(t("Регулярность"), cell_style), Paragraph(regularity_str, cell_style)],
-            [Paragraph(t("Оценка соблюдения режима"), cell_style), Paragraph(score_str, cell_style)],
+            [paragraph(t("Пропуски"), cell_style), paragraph(misses_str, cell_style)],
+            [paragraph(t("Регулярность"), cell_style), paragraph(regularity_str, cell_style)],
+            [paragraph(t("Оценка соблюдения режима"), cell_style), paragraph(score_str, cell_style)],
         ]
         stats_table = Table(stats_data, colWidths=[260, 255])
         stats_table.setStyle(TableStyle([
@@ -7280,7 +7220,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         ]))
         elements.append(stats_table)
 
-    doc.build(elements, canvasmaker=MedAvatarNumberedCanvas)
+    doc.build(elements, canvasmaker=partial(MedAvatarNumberedCanvas, report_language=lang))
     pdf_bytes = buffer.getvalue()
     buffer.seek(0)
 
@@ -7288,13 +7228,14 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     send_pdf_to_telegram_async(profile, pdf_bytes, filename, caption=t("📄 Ваш общий PDF-отчёт MED AVATAR"))
 
     return FileResponse(
-        buffer, as_attachment=True, filename=filename, content_type='application/pdf'
+        buffer, as_attachment=True, filename=filename, content_type='application/pdf',
+        headers={'Content-Language': lang, 'Vary': 'Accept-Language'},
     )
 # ПРАВКА 8: Все вьюшки взрослого отчёта теперь отдают единый 4-раздельный PDF-файл
 
 
 def _get_request_lang(request) -> str:
-    return (request.query_params.get('lang') or request.headers.get('Accept-Language', 'ru'))[:2].lower()
+    return normalize_pdf_language(request.query_params.get('lang') or request.headers.get('Accept-Language'))
 
 
 class DownloadMedicationRegimePDFAPIView(APIView):
@@ -7900,6 +7841,7 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
         responses={
             status.HTTP_201_CREATED: "Врач успешно подобран (переход к оплате)",
             status.HTTP_200_OK: "Врач не найден (экран 'Подходящий врач сейчас не найден')",
+            status.HTTP_503_SERVICE_UNAVAILABLE: "Сервис подбора врача временно недоступен",
         }
     )
     @translate_api_response(fields=['doctor.full_name','doctor.specialization'])
@@ -8044,7 +7986,8 @@ class ClientPayConsultationMockAPIView(APIView):
         request_body=ClientPayConsultationSerializer,
         responses={
             status.HTTP_200_OK: "Оплата прошла успешно, чат открыт",
-            status.HTTP_409_CONFLICT: "Врач перешёл в Offline (подобран другой врач или врач не найден)"
+            status.HTTP_409_CONFLICT: "Врач перешёл в Offline (подобран другой врач или врач не найден)",
+            status.HTTP_503_SERVICE_UNAVAILABLE: "Сервис подбора врача временно недоступен",
         }
     )
     @translate_api_response(fields=['doctor.full_name', 'doctor.specialization'])

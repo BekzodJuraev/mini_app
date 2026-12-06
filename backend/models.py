@@ -1,4 +1,7 @@
+import logging
+
 from django.db import models
+from django.db import router, transaction
 from django.contrib.auth.models import User
 from django.db.models import F
 from datetime import date,timedelta
@@ -9,6 +12,9 @@ from django.utils import timezone
 from .update import update_life_expectancy_decorator,health_recommendations_decorator,environmental_risk_decorator,monthly_report_only_tests_decorator,pet_risk_analysis_decorator,health_recommendations_start_decorator
 from django.db import models
 from .validators import validate_face_photo
+from .profile_time import get_profile_timezone
+
+logger = logging.getLogger(__name__)
 # 1. Система здоровья (например, Пищеварительная)
 class Test(models.Model):
     ROLE_CHOICES = [
@@ -819,7 +825,7 @@ class Drugs(models.Model):
     intake=models.CharField(max_length=200)
     interval=models.DurationField(null=True,blank=True)
 
-    created_at=models.DateField(auto_now_add=True)
+    created_at = models.DateField(default=timezone.localdate, editable=False)
 
     def save(self, *args, **kwargs):
         self.interval=timedelta(days=self.time_day)
@@ -834,7 +840,7 @@ class Check_Drugs(models.Model):
         Notification_drugs, on_delete=models.CASCADE, related_name='checks'
     )
 
-    date = models.DateField(auto_now_add=True)
+    date = models.DateField(default=timezone.localdate, editable=False)
     is_taken = models.BooleanField(default=True)
 
     class Meta:
@@ -959,8 +965,39 @@ class NutritionGoal(models.Model):
 
     updated_at = models.DateTimeField(auto_now=True)
 
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'calories' not in update_fields:
+            return super().save(*args, **kwargs)
+
+        using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+        with transaction.atomic(using=using):
+            super().save(*args, **kwargs)
+            effective_date = timezone.localdate(timezone=get_profile_timezone(self.profile))
+            history = NutritionGoalHistory.objects.using(using)
+            previous = history.filter(
+                profile_id=self.profile_id, effective_date__lte=effective_date,
+            ).order_by('-effective_date').first()
+            if previous is None or previous.calories != self.calories:
+                history.update_or_create(
+                    profile_id=self.profile_id, effective_date=effective_date, defaults={'calories': self.calories},
+                )
+
     def __str__(self):
         return f"Цели для {self.profile.name}"
+
+
+class NutritionGoalHistory(models.Model):
+    profile = models.ForeignKey(Profile, on_delete=models.CASCADE)
+    effective_date = models.DateField()
+    calories = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['profile', 'effective_date'], name='unique_nutrition_goal_date'),
+        ]
+
+
 @health_recommendations_decorator
 class Calories(models.Model):
     profile = models.ForeignKey(
@@ -982,22 +1019,27 @@ class Calories(models.Model):
         # 2. Проверяем только если запись подтверждена
         if self.saved:
             try:
-                goal = self.profile.nutrition_goal
-                today = timezone.now().date()
+                goal = getattr(self.profile, 'nutrition_goal', None)
+                if goal is None or goal.calories <= 0:
+                    return
+
+                profile_tz = get_profile_timezone(self.profile)
+                today = timezone.localdate(timezone=profile_tz)
+                if timezone.localdate(self.created_at, profile_tz) != today:
+                    return
 
                 # Считаем сумму калорий за СЕГОДНЯ
                 # Предполагаем, что в JSONField 'total' калории лежат как {"calories": 500}
                 # Мы пройдем по всем записям пользователя за сегодня
-                todays_records = Calories.objects.filter(
-                    profile=self.profile,
-                    created_at__date=today,
-                    saved=True
-                )
+                with timezone.override(profile_tz):
+                    todays_records = list(Calories.objects.filter(
+                        profile=self.profile, created_at__date=today, saved=True,
+                    ).values_list('total', flat=True))
 
                 total_calories_today = 0
-                for record in todays_records:
-                    if record.total and isinstance(record.total, dict):
-                        total_calories_today += record.total.get('ккал', 0)
+                for total in todays_records:
+                    if isinstance(total, dict):
+                        total_calories_today += float(total.get('ккал') or 0)
 
                 # 3. Сравниваем дневную сумму с целью
                 if total_calories_today > goal.calories:
@@ -1007,9 +1049,8 @@ class Calories(models.Model):
                         self.profile.telegram_id
                     )
 
-            except Exception as e:
-                # Логируем ошибку, если что-то пошло не так (например, нет NutritionGoal)
-                print(f"Error checking calories: {e}")
+            except Exception:
+                logger.exception('Failed to check calorie goal for record %s', self.pk)
 
 
     def __str__(self):
