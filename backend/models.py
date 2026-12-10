@@ -9,6 +9,7 @@ import uuid
 from django_q.tasks import async_task
 from django.db.models import Sum
 from django.utils import timezone
+from django.utils.functional import cached_property
 from .update import update_life_expectancy_decorator,health_recommendations_decorator,environmental_risk_decorator,monthly_report_only_tests_decorator,pet_risk_analysis_decorator,health_recommendations_start_decorator
 from django.db import models
 from .validators import validate_face_photo
@@ -194,6 +195,7 @@ class Choice(models.Model):
 class Profile(models.Model):
     username = models.OneToOneField(User, on_delete=models.CASCADE, related_name='profile')
     telegram_id = models.IntegerField(default=0, null=True, blank=True)
+    max_id = models.PositiveBigIntegerField(unique=True, null=True, blank=True)
     name=models.CharField(max_length=200,null=True,blank=True,default=None)
     lastname = models.CharField(max_length=200, null=True, blank=True,default=None)
     middle_name=models.CharField(max_length=200, null=True, blank=True,default=None)
@@ -277,8 +279,66 @@ class Profile(models.Model):
     #Overall_tone=models.IntegerField(default=0)
 
 
+    @cached_property
+    def subscription_until(self):
+        from config import YOOKASSA_TEST_MODE
+
+        payments = self.subscription_payments.filter(status=SubscriptionPayment.Status.SUCCEEDED)
+        if not YOOKASSA_TEST_MODE:
+            payments = payments.filter(test_mode=False)
+        until = None
+        for paid_at, days in payments.order_by('paid_at', 'id').values_list('paid_at', 'period_days'):
+            until = max(until or paid_at, paid_at) + timedelta(days=days)
+        return until
+
+    @property
+    def has_subscription(self):
+        until = self.subscription_until
+        return until is not None and until > timezone.now()
+
     def __str__(self):
         return self.name
+
+
+class YooKassaOrder(models.Model):
+    class Status(models.TextChoices):
+        CREATING = 'creating', 'Создаётся'
+        PENDING = 'pending', 'Ожидает оплаты'
+        SUCCEEDED = 'succeeded', 'Оплачен'
+        CANCELED = 'canceled', 'Отменён'
+        REFUNDED = 'refunded', 'Возвращён'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shop_id = models.CharField(max_length=32)
+    test_mode = models.BooleanField()
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.CREATING)
+    provider_payment_id = models.UUIDField(unique=True, null=True, blank=True)
+    return_url = models.URLField(max_length=2048)
+    confirmation_url = models.URLField(max_length=2048, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        abstract = True
+
+
+class SubscriptionPayment(YooKassaOrder):
+    profile = models.ForeignKey(Profile, on_delete=models.CASCADE, related_name='subscription_payments')
+    period_days = models.PositiveSmallIntegerField(default=30)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['profile', 'shop_id', 'test_mode'],
+                condition=models.Q(status__in=['creating', 'pending']),
+                name='unique_open_subscription_payment',
+            ),
+            models.CheckConstraint(
+                check=~models.Q(status='succeeded') | models.Q(paid_at__isnull=False),
+                name='subscription_payment_success_has_date',
+            ),
+        ]
 
 
 class ChildHealthAnalysisProfile(models.Model):
@@ -1046,7 +1106,7 @@ class Calories(models.Model):
                     # Отправляем уведомление
                     async_task(
                         'backend.tasks.send_calorie_limit_warning',
-                        self.profile.telegram_id
+                        profile_id=self.profile_id,
                     )
 
             except Exception:
@@ -1227,6 +1287,7 @@ class Consultation(models.Model):
     """
     STATUS_CHOICES = (
         ('waiting_payment', 'Ожидает оплаты'),
+        ('payment_processing', 'Подтверждается оплата'),
         ('active', 'Активна'),
         ('completed', 'Сессия завершена'),
         ('cancelled', 'Отменена'),
@@ -1378,6 +1439,25 @@ class Consultation(models.Model):
 
     def __str__(self):
         return f"Консультация #{self.id}: {self.doctor.full_name} — {self.client.name}"
+
+class ConsultationPayment(YooKassaOrder):
+    consultation = models.ForeignKey(Consultation, on_delete=models.CASCADE, related_name='payments')
+    authorization_action = models.CharField(
+        max_length=7, choices=(('capture', 'Списать'), ('cancel', 'Отменить')), blank=True,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['consultation'], condition=models.Q(status__in=['creating', 'pending']),
+                name='unique_open_consultation_payment',
+            ),
+            models.CheckConstraint(
+                check=~models.Q(status='succeeded') | models.Q(paid_at__isnull=False),
+                name='consultation_payment_success_has_date',
+            ),
+        ]
+
 
 class ConsultationMessage(models.Model):
     SENDER_CHOICES = (

@@ -525,6 +525,11 @@ def chat_update(data: dict, message: str) -> dict:
       суставы относятся к полю "Гибкость суставов" в системе "Опорно-двигательный аппарат". Сохраняй названия полей JSON.
     - При текущей боли или отёке сустава учитывай интенсивность боли, длительность и ограничение ходьбы или других
       движений. Например, если неделю болит и отекает колено, боль 7 из 10 и мешает ходить, снизь "Гибкость суставов".
+    - Для текущей жалобы на свой сустав или лодыжку установи служебное поле
+      "severe_joint_mobility_limitation": true, если из-за боли или отёка человек не может наступить на ногу,
+      опереться на неё или ходить без помощи. Это выраженное ограничение функции, даже если боль не оценена по шкале.
+      Снизь "Гибкость суставов" до критической зоны. При лёгкой боли, сохранённой опоре и обычной ходьбе,
+      а также если речь о прошлом состоянии, другом человеке или гипотетическом случае, верни false.
 
     ПРАВИЛА ТЯЖЕСТИ И ИЗМЕНЕНИЙ:
     1. КРИТИЧЕСКИЕ СИМПТОМЫ (кровоточит, острая боль, отказал): Сразу устанавливай затронутые органы в КРАСНАЮ ЗОНУ (1.0 - 2.5).
@@ -532,7 +537,8 @@ def chat_update(data: dict, message: str) -> dict:
     3. ВЫЗДОРОВЛЕНИЕ / УЛУЧШЕНИЕ: Повышай на +2.0..+5.0 (до 10.0). Ignore названия болезней, если от них вылечились.
     4. НЕ СЧИТАЙ "Общий показатель" систем и "Общий тонус" — меняй только точечные органы/системы, Python пересчитает их сам!
 
-    Верни ВЕСЬ JSON целиком с сохранением структуры.
+    Верни ВЕСЬ JSON целиком с сохранением структуры. Добавь только одно служебное поле верхнего уровня
+    "severe_joint_mobility_limitation" с логическим значением true или false.
     """
 
     response = openai.ChatCompletion.create(
@@ -552,8 +558,23 @@ def chat_update(data: dict, message: str) -> dict:
     )
 
     result_json = json.loads(response["choices"][0]["message"]["content"])
-    if not isinstance(result_json, dict) or not result_json:
+    if not isinstance(result_json, dict):
         raise ValueError('Expected a non-empty object with health scores')
+    severe_limitation = result_json.pop('severe_joint_mobility_limitation', False) is True
+    if not result_json:
+        raise ValueError('Expected a non-empty object with health scores')
+
+    if severe_limitation:
+        system_name = 'Опорно-двигательный аппарат'
+        joint_name = 'Гибкость суставов'
+        previous = data.get(system_name)
+        scores = result_json.get(system_name)
+        if not isinstance(scores, dict) and isinstance(previous, dict):
+            scores = result_json[system_name] = previous.copy()
+        if isinstance(scores, dict):
+            previous_score = previous.get(joint_name) if isinstance(previous, dict) else None
+            known_scores = [value for value in (previous_score, scores.get(joint_name)) if isinstance(value, (int, float))]
+            scores[joint_name] = min([2.5, *known_scores])
 
     # Автоматический пересчет средних значений на Python
     return recalculate_health_math(result_json)
@@ -3327,8 +3348,8 @@ def get_nutrition_ai_analysis(nutrition_data: dict) -> dict:
         model=MODEL,
         messages=messages,
         response_format={"type": "json_object"},
-        request_timeout=8,
-        timeout=8,
+        # The legacy SDK applies its default timeout when this option is omitted.
+        request_timeout=(None, None),
     )
 
     result_text = response["choices"][0]["message"]["content"]
@@ -3381,9 +3402,7 @@ def generate_scales_summary_ai(ai_payload: dict) -> dict:
     response = openai.ChatCompletion.create(
         model=MODEL,
         messages=messages,
-        response_format={"type": "json_object"},
-        request_timeout=8,
-        timeout=8,
+        response_format={"type": "json_object"}
     )
 
     result_text = response["choices"][0]["message"]["content"]

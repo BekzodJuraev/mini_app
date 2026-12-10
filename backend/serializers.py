@@ -1,7 +1,9 @@
 from rest_framework import serializers
+from .models import ConsultationPayment
 from .models import Profile,Categories_Quest,Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,Notification_drugs,NutritionGoal,Test,Question,Notification,NutritionGoalPet,PetCalories,Notification_Pet_drugs,Tests_Pet,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent,DoctorProfile, Consultation, ConsultationMessage,DoctorWithdrawal
     #,DigestiveSystem,DentalJawSystem,EndocrineSystem,CardiovascularSystem,MentalHealthSystem,ImmuneSystem,RespiratorySystem,HematopoieticMetabolicSystem,SkeletalMuscleSystem,SensorySystem,ExcretorySystem
 from django.contrib.auth.models import User
+from django.db import transaction
 import openai
 from django.utils.timezone import localtime, now
 from concurrent.futures import ThreadPoolExecutor
@@ -299,7 +301,7 @@ class RegistrationSerializer(serializers.ModelSerializer):
 
     ref = serializers.UUIDField(required=False)
     ref_family = serializers.UUIDField(required=False)
-    telegram_id = serializers.IntegerField(required=True)
+    telegram_id = serializers.IntegerField(required=False)
 
     class Meta:
         model = Profile
@@ -359,25 +361,24 @@ class RegistrationSerializer(serializers.ModelSerializer):
             user_obj.profile.health_system = health_system
             user_obj.profile.save(update_fields=['health_system'])
 
-        # 3. Создаем профиль и передаем medical_history в JSONField
-        # Передаем username=user, как у тебя было заложено в логике
+        profile_data = dict(medical_history=medical_history_dict, IK=ik, water_goal=water_goal, **validated_data)
         if ref:
-            ref_profile = Profile.objects.filter(ref=ref).first()
-            profile = Profile.objects.create(
-                username=user, recommended_by_partner=ref_profile,
-                medical_history=medical_history_dict, IK=ik, water_goal=water_goal, **validated_data
-            )
+            profile_data['recommended_by_partner'] = Profile.objects.filter(ref=ref).first()
         elif ref_family:
-            ref_family_profile = Profile.objects.filter(family_ref=ref_family).first()
-            profile = Profile.objects.create(
-                username=user, recommended_by_family=ref_family_profile, family=ref_family_profile,
-                medical_history=medical_history_dict, IK=ik, water_goal=water_goal, **validated_data
+            family = Profile.objects.filter(family_ref=ref_family).first()
+            profile_data.update(recommended_by_family=family, family=family)
+
+        with transaction.atomic():
+            User.objects.select_for_update().get(pk=user.pk)
+            profile, created = Profile.objects.select_for_update().get_or_create(
+                username=user, defaults=profile_data,
             )
-        else:
-            profile = Profile.objects.create(
-                username=user, medical_history=medical_history_dict,
-                IK=ik, water_goal=water_goal, **validated_data
-            )
+            if not created:
+                if profile.date_birth is not None:
+                    raise serializers.ValidationError('Профиль уже заполнен.')
+                for field, value in profile_data.items():
+                    setattr(profile, field, value)
+                profile.save(update_fields=tuple(profile_data))
 
         # Запускаем поток для OpenAI
         Thread(target=fetch_and_save_health, args=(user,)).start()
@@ -646,7 +647,11 @@ class RelationshipBabySer(serializers.ModelSerializer):
 
 
 class LoginSer(serializers.Serializer):
-    telegram_id=serializers.CharField(required=True,write_only=True)
+    telegram_id = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=2**63 - 1, write_only=True)
+    init_data = serializers.CharField(
+        required=False, max_length=16384, trim_whitespace=False, write_only=True,
+        help_text='Подписанная строка window.WebApp.initData для привязки бота MAX.',
+    )
     login=serializers.CharField(required=True)
     password=serializers.CharField(required=True)
 
@@ -657,21 +662,25 @@ class VerifyCodeSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=6, min_length=6)
 class ProfileSer(serializers.ModelSerializer):
     age=serializers.IntegerField()
+    subscription_until = serializers.DateTimeField(read_only=True)
+    has_subscription = serializers.BooleanField(read_only=True)
 
 
     class Meta:
         model=Profile
-        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk']
+        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until']
 
 
 
 class ProfileUpdateSer(serializers.ModelSerializer):
     email=serializers.EmailField(source="username.email")
     login=serializers.CharField(source="username.username")
+    subscription_until = serializers.DateTimeField(read_only=True)
+    has_subscription = serializers.BooleanField(read_only=True)
 
     class Meta:
         model=Profile
-        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight']
+        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until']
 
     def update(self, instance, validated_data):
 
@@ -1698,6 +1707,23 @@ class ClientPayConsultationSerializer(serializers.Serializer):
         required=False,
         help_text="Выбранный способ оплаты"
     )
+
+
+class ClientConsultationPaymentResponseSerializer(serializers.Serializer):
+    message = serializers.CharField()
+    consultation_id = serializers.IntegerField()
+    status = serializers.ChoiceField(choices=Consultation.STATUS_CHOICES, help_text='Статус консультации.')
+    is_paid = serializers.BooleanField(help_text='Подтверждена ли оплата консультации.')
+    room_name = serializers.CharField(allow_null=True, help_text='Имя комнаты после подтверждения оплаты.')
+    payment_id = serializers.UUIDField(allow_null=True, help_text='ID созданного платежа.')
+    payment_status = serializers.ChoiceField(
+        choices=ConsultationPayment.Status.choices,
+        allow_null=True,
+        help_text='Статус платежа. `null`, если счёт ещё не создан.',
+    )
+    confirmation_url = serializers.URLField(allow_blank=True, help_text='Ссылка на страницу оплаты ЮKassa.')
+    price = serializers.IntegerField(help_text='Стоимость консультации в рублях.')
+    test_mode = serializers.BooleanField(allow_null=True, help_text='Создан ли платёж в тестовом магазине.')
 
 
 class ClientCallResponseSerializer(serializers.Serializer):

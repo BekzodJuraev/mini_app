@@ -12,6 +12,30 @@ logger = logging.getLogger(__name__)
 VOLUME_PATTERN = re.compile(r'\d\s*(?:мл|л|литр\w*|миллилитр\w*|ml|l|lit[er]+s?)\b', re.IGNORECASE)
 
 
+def calorie_goals_by_date(profile, dates):
+    dates = sorted(dates)
+    if not dates:
+        return {}
+
+    history = NutritionGoalHistory.objects.filter(profile=profile)
+    goal = (history.filter(effective_date__lt=dates[0])
+            .order_by('-effective_date').values_list('calories', flat=True).first())
+    changes = iter(history.filter(effective_date__range=(dates[0], dates[-1]))
+                   .order_by('effective_date').values_list('effective_date', 'calories'))
+    change = next(changes, None)
+    goals = {}
+    for day in dates:
+        while change is not None and change[0] <= day:
+            goal = change[1]
+            change = next(changes, None)
+        goals[day] = goal
+    return goals
+
+
+def calorie_goal_percentage(kcal, goal):
+    return round(100 * kcal / goal, 1) if goal else None
+
+
 def calculate_monthly_nutrition_stats(profile, report_at=None):
     """
     Считает статистику питания за последние 30 дней только по подтвержденным записям (saved=True):
@@ -71,19 +95,14 @@ def calculate_monthly_nutrition_stats(profile, report_at=None):
     avg_fiber = round(sum(x['fiber'] for x in daily_totals.values()) / active_days_count)
     avg_water = round(sum(x['water'] for x in daily_totals.values()) / active_days_count, 2)
 
-    history = NutritionGoalHistory.objects.filter(profile=profile)
-    baseline = history.filter(effective_date__lt=start_date).order_by('-effective_date').first()
-    changes = dict(history.filter(effective_date__range=(start_date, today)).values_list('effective_date', 'calories'))
-    daily_goal = baseline.calories if baseline else 0
-    percentages_list = []
-    for d in dates_list:
-        daily_goal = changes.get(d, daily_goal)
-        day_kcal = daily_totals.get(d, {}).get('kcal', 0.0)
-        percentages_list.append(round(100 * day_kcal / daily_goal, 1) if daily_goal else None)
+    goals = calorie_goals_by_date(profile, dates_list)
+    daily_calories = {day: totals['kcal'] for day, totals in daily_totals.items()}
+    percentages_list = [calorie_goal_percentage(daily_calories.get(day, 0), goals[day]) for day in dates_list]
 
     return {
         "dates_list": dates_list,
         "percentages_list": percentages_list,
+        "daily_calories": daily_calories,
         "has_goal": goal_calories > 0,
         "goal": (
             {

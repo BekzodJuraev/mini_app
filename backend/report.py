@@ -47,7 +47,10 @@ def calculate_age_str(birth_date: date) -> str:
     years = today.year - birth_date.year - ((today.month, today.day) < (birth_date.month, birth_date.day))
     if years < 0:
         return "Данные не указаны"
+    return format_years(years)
 
+
+def format_years(years: int) -> str:
     if years % 10 == 1 and years % 100 != 11:
         suffix = "год"
     elif 2 <= years % 10 <= 4 and (years % 100 < 10 or years % 100 >= 20):
@@ -82,14 +85,14 @@ def format_smoking_from_history(med_history: dict, ik_value) -> str:
     now_smoke = str(med_history.get("now_smoke", "")).lower()
     recent_smoke = str(med_history.get("recent_smoke", "")).lower()
     per_day = med_history.get("smoke_per_day_count") or 0
-    exp_years = med_history.get("exp_smoke_years") or 0
+    try:
+        exp_years = int(med_history.get("exp_smoke_years") or 0)
+    except (TypeError, ValueError, OverflowError):
+        exp_years = 0
 
     if now_smoke in ("yes", "true", "да", "1"):
-        if per_day and exp_years:
-            return f"Курит: {per_day} сигарет в день, стаж {exp_years} лет"
-        elif per_day:
-            return f"Курит: {per_day} сигарет в день"
-        return "Курит"
+        smoking = f"Курит: {per_day} сигарет в день" if per_day else "Курит"
+        return f"{smoking}, стаж {format_years(exp_years)}" if exp_years > 0 else smoking
     elif recent_smoke in ("yes", "true", "да", "1"):
         return "Курил ранее"
     elif now_smoke in ("no", "false", "нет", "0"):

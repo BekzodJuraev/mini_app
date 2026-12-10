@@ -11,9 +11,14 @@ from django.test import TestCase, override_settings
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
-from .models import Calories, Chat, Check_Drugs, Consultation, DoctorProfile, Drugs, Notification_drugs, NutritionGoal, Profile
+from .models import (
+    Calories, Chat, Check_Drugs, ChildMeasurement, Consultation, DoctorProfile, Drugs,
+    Notification_drugs, NutritionGoal, Profile,
+)
+from .report import format_smoking_from_history
 from .report_calories import calculate_monthly_nutrition_stats, update_nutrition_ai_report_for_profile
 from .report_medications import calculate_monthly_medication_stats
+from .views import build_medication_chart
 
 
 class HealthReportRegressionTests(TestCase):
@@ -22,6 +27,18 @@ class HealthReportRegressionTests(TestCase):
         self.profile = Profile.objects.bulk_create([Profile(username=self.user, timezone='Asia/Tashkent')])[0]
         self.client = APIClient()
         self.client.force_authenticate(self.user)
+
+    def read_pdf(self, response):
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        with fitz.open(stream=b''.join(response.streaming_content), filetype='pdf') as pdf:
+            return '\n'.join(page.get_text() for page in pdf)
+
+    def test_smoking_duration_uses_russian_year_forms(self):
+        for years, suffix in ((1, 'год'), (3, 'года'), (5, 'лет'), (11, 'лет'), (21, 'год'), (24, 'года')):
+            with self.subTest(years=years):
+                history = {'now_smoke': 'yes', 'smoke_per_day_count': 8, 'exp_smoke_years': str(years)}
+                self.assertEqual(format_smoking_from_history(history, None), f'Курит: 8 сигарет в день, стаж {years} {suffix}')
 
     def test_report_counts_only_due_medication_checks_after_local_midnight(self):
         report_at = datetime(2026, 12, 2, 19, 3, tzinfo=timezone.utc)
@@ -77,6 +94,54 @@ class HealthReportRegressionTests(TestCase):
         self.assertEqual(report.diet_report, '')
         self.assertTrue(report.general_recommendations)
 
+    @patch('backend.views.send_pdf_to_messengers_async')
+    @patch('backend.views.update_nutrition_ai_report_for_profile', return_value=None)
+    @patch('backend.views.get_or_update_scales_summary_report', return_value=SimpleNamespace(
+        brief_summary='', dynamics_analysis='', norms_comparison='', personal_recommendations='',
+    ))
+    @patch('backend.views.build_medication_chart', wraps=build_medication_chart)
+    def test_nutrition_statistics_and_both_pdfs_keep_old_goal_and_show_record_without_goal(self, chart, *_):
+        Profile.objects.filter(pk=self.profile.pk).update(timezone='Europe/Moscow')
+        self.profile.refresh_from_db()
+        statistics_url = '/api/calories/statistics/monthly?year=2026&month=12'
+        no_goal_at = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+        old_goal_at = datetime(2026, 12, 6, 20, 30, tzinfo=timezone.utc)
+        new_goal_at = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+
+        with patch('django.utils.timezone.now', return_value=no_goal_at):
+            Calories.objects.bulk_create([Calories(profile=self.profile, saved=True, total={'ккал': 100})])
+        with patch('django.utils.timezone.now', return_value=old_goal_at):
+            self.assertEqual(self.client.post('/api/nutrition', {'calories': 1000}).status_code, 201)
+            Calories.objects.bulk_create([
+                Calories(profile=self.profile, saved=True, total={'ккал': 160}),
+                Calories(profile=self.profile, saved=False, total={'ккал': 800}),
+            ])
+            self.assertEqual(self.client.get(statistics_url).data['daily_details']['2026-12-06']['percentage'], 16)
+
+        with patch('django.utils.timezone.now', return_value=new_goal_at), patch('backend.views.now', return_value=new_goal_at):
+            self.assertEqual(self.client.patch('/api/nutrition', {'calories': 2000}, format='json').status_code, 200)
+            Calories.objects.bulk_create([Calories(profile=self.profile, saved=True, total={'ккал': 400})])
+            statistics = self.client.get(statistics_url).data
+            days = statistics['daily_details']
+            self.assertIsNone(days['2026-12-05']['percentage'])
+            self.assertEqual(days['2026-12-05']['fact']['calories'], 100)
+            self.assertEqual(days['2026-12-06']['percentage'], 16)
+            self.assertEqual(days['2026-12-06']['goal']['calories'], 1000)
+            self.assertEqual(days['2026-12-07']['percentage'], 20)
+            self.assertEqual(statistics['average_monthly_percent'], 18)
+
+            for url in ('/api/report/personal', '/api/report/calories'):
+                with self.subTest(url=url):
+                    rendered = self.read_pdf(self.client.get(url))
+                    self.assertIn('05.12 — 100 ккал', rendered)
+                    self.assertIn('Оранжевые отметки', rendered)
+                    dates, percentages = chart.call_args.args
+                    values = dict(zip(dates, percentages))
+                    self.assertIsNone(values[date(2026, 12, 5)])
+                    self.assertEqual(values[date(2026, 12, 6)], 16)
+                    self.assertEqual(values[date(2026, 12, 7)], 20)
+                    self.assertEqual(chart.call_args.kwargs['recorded_dates'][date(2026, 12, 5)], 100)
+
     @patch('backend.views.Thread')
     @patch('backend.update.Thread')
     @patch('backend.views.evaluate_food_healthiness', return_value='good')
@@ -123,7 +188,7 @@ class HealthReportRegressionTests(TestCase):
     @override_settings(CACHES={
         'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'pdf-locale-test'},
     })
-    @patch('backend.views.send_pdf_to_telegram_async')
+    @patch('backend.views.send_pdf_to_messengers_async')
     @patch('backend.views.get_or_update_scales_summary_report')
     @patch('backend.pdf_localization.openai.ChatCompletion.create')
     def test_pdf_download_survives_translation_errors_and_retries_translation(self, translate, health_report, _telegram):
@@ -163,6 +228,71 @@ class HealthReportRegressionTests(TestCase):
                 self.assertIn(translated, pdf_text(lang))
                 self.assertIn(translated, pdf_text(lang))
                 self.assertEqual(translate.call_count, 2)
+
+    @patch('backend.views.send_pdf_to_messengers_async')
+    @patch('backend.views.get_or_update_scales_summary_report', return_value=SimpleNamespace(
+        brief_summary='', dynamics_analysis='', norms_comparison='', personal_recommendations='',
+    ))
+    @patch('backend.pdf_localization.openai.ChatCompletion.create', side_effect=TimeoutError)
+    def test_general_pdf_localizes_city_and_transliterates_name_without_translation_service(self, *_):
+        full_name = 'Медаватар Дарья Тестовна'
+        Profile.objects.filter(pk=self.profile.pk).update(
+            name='Дарья', lastname='Медаватар', middle_name='Тестовна', place_of_residence='Москва',
+        )
+        self.profile.refresh_from_db()
+        for lang, city, expected_name in (
+            ('ru', 'Москва', full_name),
+            ('en', 'Moscow', 'Medavatar Darya Testovna'),
+            ('uz', 'Moskva', 'Medavatar Darya Testovna'),
+        ):
+            with self.subTest(lang=lang):
+                rendered = self.read_pdf(self.client.get('/api/report/personal', HTTP_ACCEPT_LANGUAGE=lang))
+                self.assertIn(city, rendered)
+                self.assertIn(expected_name, rendered)
+                if lang != 'ru':
+                    self.assertNotIn(full_name, rendered)
+                    self.assertNotIn('Москва', rendered)
+
+    @patch('backend.views.send_pdf_to_messengers_async')
+    @patch('backend.pdf_localization.openai.ChatCompletion.create', side_effect=TimeoutError)
+    def test_child_tracking_pdf_exports_partially_filled_measurements_on_all_three_languages(self, translate, _telegram):
+        Profile.objects.filter(pk=self.profile.pk).update(name='Дарья', date_birth=date(2025, 6, 2))
+        self.profile.refresh_from_db()
+        measurement = ChildMeasurement.objects.create(
+            child=self.profile, scheduled_date=date(2026, 12, 6), actual_date=date(2026, 12, 6),
+        )
+        ChildMeasurement.objects.create(child=self.profile, scheduled_date=date(2026, 12, 22))
+        url = '/api/baby/tracking/download'
+        self.assertEqual(self.client.get(url, HTTP_ACCEPT_LANGUAGE='en').status_code, 400)
+        self.assertEqual(self.client.post(
+            f'/api/baby/tracking/physical/{measurement.pk}', {'height_cm': 72, 'weight_kg': 9.2}, format='json',
+        ).status_code, 200)
+        self.assertEqual(self.client.post(
+            f'/api/baby/tracking/regime/{measurement.pk}',
+            {'feeding_type': ['Грудное молоко', 'Вода'], 'sleep_quality': 'Хороший'}, format='json',
+        ).status_code, 200)
+        measurement.refresh_from_db()
+        self.assertEqual(measurement.status, 'pending')
+
+        for lang, title in (
+            ('ru', 'Отчёт наблюдений ребёнка'), ('en', 'Child tracking report'), ('uz', 'Bola kuzatuvi hisoboti'),
+        ):
+            with self.subTest(lang=lang):
+                translate.reset_mock()
+                if lang == 'ru':
+                    response = self.client.get(url, HTTP_ACCEPT_LANGUAGE=lang)
+                    translate.assert_not_called()
+                else:
+                    with self.assertLogs('backend.pdf_localization', level='WARNING'):
+                        response = self.client.get(url, HTTP_ACCEPT_LANGUAGE=lang)
+                    translate.assert_called_once()
+                self.assertEqual(response['Content-Language'], lang)
+                rendered = self.read_pdf(response)
+                self.assertIn(title, rendered)
+                self.assertIn('Дарья' if lang == 'ru' else 'Darya', rendered)
+                self.assertIn('72', rendered)
+                self.assertIn('9.2', rendered)
+                self.assertNotIn('22.12.2026', rendered)
 
 
 class ChatHealthUpdateTests(TestCase):
@@ -222,6 +352,37 @@ class ChatHealthUpdateTests(TestCase):
         self.assertEqual(stats[self.system_name]['Общий показатель'], 9.3)
         self.assertEqual(stats[self.system_name]['Мышцы'], 9.6)
         self.assertEqual(stats['Иммунная система'], 9.6)
+
+    @patch('backend.views.db.connections.close_all')
+    @patch('backend.update.Thread')
+    @patch('backend.views.Thread')
+    @patch('backend.prompt.openai.ChatCompletion.create')
+    def test_severe_loss_of_weight_bearing_reduces_joint_score_more_than_mild_pain(self, completion, thread, *_):
+        initial = {self.system_name: dict.fromkeys(self.initial_scores[self.system_name], 8.7), 'Иммунная система': 9.6}
+        Profile.objects.filter(pk=self.profile.pk).update(health_system=initial)
+
+        for complaint, severe, joint_score, overall in (
+            ('Лодыжка немного болит, отёка нет, хожу как обычно.', False, 8.7, 8.7),
+            ('Лодыжка сильно опухла, болит даже в покое. Я совсем не могу наступить на ногу.', True, 2.5, 7.7),
+        ):
+            with self.subTest(complaint=complaint):
+                updated = deepcopy(initial)
+                updated['severe_joint_mobility_limitation'] = severe
+                if severe:
+                    updated[self.system_name]['Гибкость суставов'] = 8.6
+                completion.side_effect = [
+                    self.reply('user_info, health_update'), self.reply(self.generic_reply),
+                    {'choices': [{'message': {'content': json.dumps(updated, ensure_ascii=False)}}]},
+                ]
+                self.assertEqual(self.client.post('/api/profile/chat', {'message': complaint}, format='json').status_code, 200)
+                thread.call_args.kwargs['target']()
+                response = self.client.get('/api/profile/healthsystem')
+                stats = {item['name']: item['value'] for item in response.data['health_system']}
+                self.assertEqual(stats[self.system_name]['Гибкость суставов'], joint_score)
+                self.assertEqual(stats[self.system_name]['Общий показатель'], overall)
+                self.assertEqual(stats[self.system_name]['Мышцы'], 8.7)
+                self.assertEqual(stats['Иммунная система'], 9.6)
+                self.assertNotIn('severe_joint_mobility_limitation', stats)
 
     @patch('backend.update.Thread')
     @patch('backend.views.Thread')

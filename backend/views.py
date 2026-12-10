@@ -1,7 +1,7 @@
 from rest_framework.permissions import IsAuthenticated
 from django.db.models import ExpressionWrapper, F, DurationField, DateField
-from datetime import date, datetime, timedelta
-from django.db import transaction
+from datetime import date, datetime, time as day_time, timedelta
+from django.db import IntegrityError, transaction
 from rest_framework.parsers import MultiPartParser, FormParser
 from collections import defaultdict
 from django.contrib.auth import authenticate,login,logout
@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape
 
 import os
 import uuid
+import config
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -36,6 +37,13 @@ from django import db
 from django.core.mail import send_mail
 from django.core.cache import cache
 from .report import collect_all_user_health_data,get_or_update_scales_summary_report
+from .max_bot import verified_max_id
+from .consultation_payments import (
+    ConsultationPaymentConflict, checkout_consultation, doctor_can_take_consultation, refresh_consultation_payment,
+)
+from .subscription_views import payment_error
+from .yookassa_payments import CheckoutUnavailable, OPEN_STATUSES, PaymentVerificationError
+from requests import RequestException
 from .serializers import (
     SetResetPasswordSer,
     VerifyCodeSerializer,
@@ -140,24 +148,26 @@ from .serializers import (
 from threading import Thread
 from datetime import date
 from django.utils import timezone
-from .tasks import send_pdf_to_telegram_async
+from .tasks import send_pdf_to_messengers_async
 from .main_function import build_user_data_payload
 from rest_framework.views import APIView
-from drf_yasg.utils import swagger_auto_schema
+from drf_yasg.utils import no_body, swagger_auto_schema
 from django.db.models import Exists, OuterRef
-from .report_calories import update_nutrition_ai_report_for_profile,calculate_monthly_nutrition_stats
+from .report_calories import (
+    calculate_monthly_nutrition_stats, calorie_goal_percentage, calorie_goals_by_date,
+    update_nutrition_ai_report_for_profile,
+)
 from .report_medications import calculate_monthly_medication_stats
 from .profile_time import get_profile_timezone
 from .calorie_portions import edit_food_portions
-from .pdf_localization import normalize_pdf_language, pdf_label, pdf_translator
+from .pdf_localization import normalize_pdf_language, pdf_label, pdf_translator, transliterate_pdf_text
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from django.contrib.auth.models import User
 from rest_framework.authtoken.models import Token
-from rest_framework.authentication import TokenAuthentication
 from .models import Profile,Quest,Categories_Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Check_Drugs,Daily_check,Rentgen_Image,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,PetRentgen,PetRentgen_Image,PetDaily_check,PetCalories,Notification_drugs,NutritionGoal,Test,Notification,NutritionGoalPet,Notification_Pet_drugs,Tests_Pet,BloodPressure,PetShare,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent
-from django.db.models.functions import ExtractYear,TruncDate
+from django.db.models.functions import Coalesce, ExtractYear, TruncDate
 from django.utils.timezone import now
 import time
 from .prompt import chat_system,crash_test,lifestyle_test,symptoms_test,lestnica_test,breath_test,genchi_test,ruffier_test,kotova_test,martinet_test,cooper_test,chat_update,daily_check,rentgen,get_health_scale_pet,lifestyle_test_dog,habit_test_dog,emotion_test_dog,emotion_test_cat,sleep_test_cat,apetit_test_cat,povidenie_test_grizuna,apetit_test_grizuna,forma_test_grizuna,calories,petrentgen,petdaily_check,pet_calories,chat_update_pet,chat_system_pet,calories_edit,testadmin,calories_pet_edit,blood_pressure_test,life_expectancy,single_pressure_analysis,detect_context,evaluate_food_healthiness,critical_analysis_ai,get_full_men_health_analysis,get_female_health_analysis,get_main_avatar_url,get_child_health_analysis
@@ -852,7 +862,7 @@ class RegisterAPIView(APIView):
     )
     def put(self,request,*args,**kwargs):
         profile=request.user.profile
-        serializer = self.serializer_class(profile,data=request.data)
+        serializer = self.serializer_class(profile, data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()
 
@@ -959,8 +969,9 @@ class UpdateAdultCredentialsAPIView(APIView):
 
         # 5. Обновляем telegram_id, пол и who_is в Profile
         update_fields = []
-        if v_data.get('telegram_id') is not None:
-            profile.telegram_id = v_data['telegram_id']
+        telegram_id = v_data.get('telegram_id')
+        if telegram_id is not None:
+            profile.telegram_id = telegram_id
             update_fields.append('telegram_id')
 
         gender_lower = str(profile.gender or '').strip().lower()
@@ -983,44 +994,80 @@ class UpdateAdultCredentialsAPIView(APIView):
             profile.save(update_fields=update_fields)
 
         token, _ = Token.objects.get_or_create(user=user)
+        message = "Логин и пароль успешно обновлены."
+        if telegram_id is not None:
+            message = "Логин, пароль и Telegram ID успешно обновлены."
 
         return Response(
             {
-                "message": "Логин, пароль и Telegram ID успешно обновлены.",
+                "message": message,
                 "token": token.key,
             },
             status=status.HTTP_200_OK,
         )
 class LoginAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
     serializer_class = LoginSer
 
     @swagger_auto_schema(
+        security=[],
+        operation_summary='Войти в аккаунт из браузера, Telegram или MAX',
+        operation_description=(
+            'Передайте логин и пароль. Для входа из Telegram можно добавить `telegram_id`, чтобы обновить '
+            'адрес доставки. Для привязки MAX передайте исходную строку `window.WebApp.initData` '
+            'в поле `init_data`. Бэкенд проверит подпись, сохранит MAX ID и выдаст обычный токен аккаунта. '
+            'При входе без этих полей адреса доставки сохраняются.\n\n'
+            'Фронт сохраняет `token` и передаёт его в `Authorization: Token <токен>` в следующих запросах.'
+        ),
         request_body=LoginSer,
-        responses={status.HTTP_200_OK: '{"message": "Login successful", "token": "..."}'}
+        responses={
+            200: openapi.Response('Вход выполнен.', examples={'application/json': {'message': 'Login successful', 'token': '...'}}),
+            400: 'Некорректное тело запроса.',
+            401: 'Неверный логин, пароль или подписанные данные MAX (`invalid_max_init_data`).',
+            409: '`max_link_conflict` — MAX ID уже привязан к другому аккаунту или у аккаунта есть другой MAX ID.',
+            503: '`max_unavailable` — для привязки MAX на сервере требуется `MAX_BOT`.',
+        },
     )
     def post(self, request):
         serializer = self.serializer_class(data=request.data)
-        if serializer.is_valid():
-            username = serializer.validated_data.get('login')
-            password = serializer.validated_data.get('password')
-            telegram_id = serializer.validated_data.get('telegram_id')
+        if not serializer.is_valid():
+            return Response({'message': 'Invalid form data', 'errors': serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
-            user = authenticate(username=username, password=password)
-            if user is not None:
+        data = serializer.validated_data
+        user = authenticate(username=data['login'], password=data['password'])
+        if user is None:
+            return Response({'message': 'Пользователь не зарегистрирован'}, status=status.HTTP_401_UNAUTHORIZED)
 
-                profile = user.profile
-                profile.telegram_id = telegram_id
-                profile.save(update_fields=['telegram_id'])
+        max_id = None
+        if 'init_data' in data:
+            if not config.MAX_BOT:
+                return Response({'code': 'max_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            try:
+                max_id = verified_max_id(data['init_data'], config.MAX_BOT)
+            except (ValueError, KeyError):
+                return Response({'code': 'invalid_max_init_data'}, status=status.HTTP_401_UNAUTHORIZED)
 
-                token, created = Token.objects.get_or_create(user=user)
-                response_data = {'message': 'Login successful', 'token': token.key}
+        with transaction.atomic():
+            if max_id is not None:
+                try:
+                    with transaction.atomic():
+                        User.objects.select_for_update().get(pk=user.pk)
+                        profiles = Profile.objects.filter(username=user)
+                        profile = profiles.first()
+                        if profile is None:
+                            Profile.objects.bulk_create([Profile(username=user, max_id=max_id)])
+                        elif profile.max_id is None:
+                            profiles.update(max_id=max_id)
+                        elif profile.max_id != max_id:
+                            return Response({'code': 'max_link_conflict'}, status=status.HTTP_409_CONFLICT)
+                except IntegrityError:
+                    return Response({'code': 'max_link_conflict'}, status=status.HTTP_409_CONFLICT)
+            if data.get('telegram_id'):
+                Profile.objects.filter(username=user).update(telegram_id=data['telegram_id'])
+            token, _ = Token.objects.get_or_create(user=user)
 
-                return Response(response_data, status=status.HTTP_200_OK)
-            else:
-                return Response({'message': 'Пользователь не зарегистрирован'}, status=status.HTTP_401_UNAUTHORIZED)
-
-        return Response({'message': 'Invalid form data', 'errors': serializer.errors},
-                        status=status.HTTP_400_BAD_REQUEST)
+        return Response({'message': 'Login successful', 'token': token.key}, status=status.HTTP_200_OK)
 
 
 
@@ -1099,29 +1146,19 @@ class VerifyResetCode(APIView):
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from rest_framework.authentication import TokenAuthentication
 from rest_framework.permissions import IsAuthenticated
-from django_q.models import Schedule
 
 
 class LogoutAPIView(APIView):
-    authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
+    @swagger_auto_schema(
+        operation_summary='Выйти из аккаунта',
+        operation_description='Отзывает общий токен аккаунта. Адреса доставки Telegram и MAX сохраняются.',
+        responses={200: 'Выход выполнен.'},
+    )
     def post(self, request):
-        profile = request.user.profile
-        tg_id = profile.telegram_id
-
-        # 1. Если telegram_id был привязан, удаляем все отложенные задачи из django-q
-        if tg_id:
-            Schedule.objects.filter(name__icontains=str(tg_id)).delete()
-
-        # 2. Очищаем telegram_id у профиля
-        profile.telegram_id = None
-        profile.save(update_fields=['telegram_id'])
-
-        # 3. Удаляем токен авторизации
-        request.user.auth_token.delete()
+        request.auth.delete()
 
         return Response({"message": "Successfully logged out."}, status=status.HTTP_200_OK)
 
@@ -1129,6 +1166,13 @@ class ProfileAPIView(APIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ProfileSer
     @swagger_auto_schema(
+        operation_summary='Получить основной профиль и статус подписки',
+        operation_description=(
+            'Поля `has_subscription` и `subscription_until` показывают состояние подписки текущего аккаунта. '
+            '`subscription_until` — дата и время окончания в формате `ДД.ММ.ГГГГ ЧЧ:ММ` или `null`. '
+            'После подтверждения оплаты через webhook или `GET /api/subscription/payments/{payment_id}` '
+            'запросите профиль заново, чтобы обновить экран.'
+        ),
         responses={status.HTTP_200_OK: ProfileSer()}
     )
     @translate_api_response(fields=['pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus'])
@@ -2129,7 +2173,8 @@ class MonthlyStatisticsView(APIView):
 
     def get(self, request):
         profile = request.user.profile
-        today = localtime(now()).date()
+        profile_tz = get_profile_timezone(profile)
+        today = timezone.localdate(now(), profile_tz)
 
         try:
             year = int(request.query_params.get("year", today.year))
@@ -2144,11 +2189,11 @@ class MonthlyStatisticsView(APIView):
             )
 
         goal = getattr(profile, "nutrition_goal", None)
-        has_goal = goal is not None and getattr(goal, "calories", 0) > 0
 
         queryset = Calories.objects.filter(
             profile=profile,
-            created_at__date__range=[start_of_month, end_of_month],
+            created_at__gte=datetime.combine(start_of_month, day_time.min, tzinfo=profile_tz),
+            created_at__lt=datetime.combine(end_of_month + timedelta(days=1), day_time.min, tzinfo=profile_tz),
             saved=True,
         ).values("created_at", "total")
 
@@ -2163,8 +2208,7 @@ class MonthlyStatisticsView(APIView):
         )
 
         for entry in queryset:
-            dt = entry["created_at"]
-            day = localtime(dt).date() if timezone.is_aware(dt) else (dt.date() if hasattr(dt, "date") else dt)
+            day = timezone.localdate(entry["created_at"], profile_tz)
             t = entry["total"] or {}
 
             daily_data[day]["calories"] += float(t.get("ккал", 0))
@@ -2173,22 +2217,23 @@ class MonthlyStatisticsView(APIView):
             daily_data[day]["uglevod"] += float(t.get("углеводы", 0))
             daily_data[day]["klechatka"] += float(t.get("клетчатка", 0))
 
-        total_monthly_percent = 0.0
+        daily_goals = calorie_goals_by_date(profile, daily_data)
+        percentages = []
         daily_details = {}
 
         for day, stats in daily_data.items():
-            if has_goal:
-                raw_percent = (stats["calories"] / goal.calories) * 100
-                day_percent = round(raw_percent, 1)  # без обрезки на 100%
+            day_goal = daily_goals[day]
+            day_percent = calorie_goal_percentage(stats["calories"], day_goal)
+            if day_percent is not None:
+                percentages.append(day_percent)
                 goal_data = {
-                    "calories": goal.calories,
+                    "calories": day_goal,
                     "belok": getattr(goal, "proteins", 0),
                     "jir": getattr(goal, "fats", 0),
                     "uglevod": getattr(goal, "carbs", 0),
                     "klechatka": getattr(goal, "fiber", 0),
                 }
             else:
-                day_percent = None
                 goal_data = None
 
             daily_details[day.strftime("%Y-%m-%d")] = {
@@ -2197,15 +2242,7 @@ class MonthlyStatisticsView(APIView):
                 "percentage": day_percent,
             }
 
-            if day_percent is not None:
-                total_monthly_percent += day_percent
-
-        days_tracked = len(daily_data)
-        average_monthly_percent = (
-            round(total_monthly_percent / days_tracked, 1)
-            if (has_goal and days_tracked > 0)
-            else None
-        )
+        average_monthly_percent = round(sum(percentages) / len(percentages), 1) if percentages else None
 
         return Response(
             {
@@ -5450,7 +5487,6 @@ def _run_avatar_generation(profile_id):
         # Обязательно закрываем соединения с БД в фоновом потоке
         db.connections.close_all()
 class AvatarGenerationAPIView(APIView):
-    authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -5649,7 +5685,6 @@ class ProfileMainAvatarAPIView(APIView):
     """
     Получение одного главного аватара на основе расчета баллов здоровья (без AI).
     """
-    authentication_classes = [TokenAuthentication]
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -6043,7 +6078,7 @@ def make_scaled_rl_image(img_source, max_w=480, max_h=520):
     return RLImage(img_source, width=iw * ratio, height=ih * ratio)
 
 import math
-def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
+def build_medication_chart(dates_list, percentages_list, allow_over_100=False, recorded_dates=()):
     """
     Векторный график (30 дней).
     - Подписи дат сдвинуты ниже оси X (не сливаются с линией).
@@ -6059,6 +6094,7 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
     grid_color = colors.HexColor('#E2E8F0')
     axis_color = colors.HexColor('#0F172A')
     line_color = colors.HexColor('#3B82F6')
+    missing_goal_color = colors.HexColor('#C2410C')
     text_color = colors.HexColor('#334155')
 
     max_pct = max((pct for pct in percentages_list if pct is not None), default=100.0)
@@ -6084,16 +6120,21 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
     num_days = len(dates_list)
     step_x = chart_w / max(num_days - 1, 1)
     segments = [[]]
+    recorded_points = []
 
     for idx, (d, pct) in enumerate(zip(dates_list, percentages_list)):
         x_pos = chart_x + idx * step_x
         if pct is None:
             if segments[-1]:
                 segments.append([])
+            if d in recorded_dates:
+                recorded_points.append(Circle(x_pos, chart_y + 4, 2, fillColor=None, strokeColor=missing_goal_color))
         else:
             val = pct if allow_over_100 else min(pct, 100.0)
             y_pos = chart_y + (val / float(max_scale)) * chart_h
             segments[-1].extend([x_pos, y_pos])
+            if d in recorded_dates:
+                recorded_points.append(Circle(x_pos, y_pos, 2, fillColor=line_color, strokeColor=None))
 
         drawing.add(Line(
             x_pos, chart_y, x_pos, chart_y + chart_h,
@@ -6115,47 +6156,44 @@ def build_medication_chart(dates_list, percentages_list, allow_over_100=False):
             drawing.add(PolyLine(points, strokeColor=line_color, strokeWidth=1.5))
         elif points:
             drawing.add(Circle(*points, r=2, fillColor=line_color, strokeColor=None))
+    for point in recorded_points:
+        drawing.add(point)
 
     return drawing
 class DownloadPDFReportAPIView(APIView):
-    """
-    GET: Выгрузка PDF-отчета по замерам ребёнка:
-    - Поддержка языка через Accept-Language / ?lang= (pdf_t)
-    - Очистка скобок у feeding_type (список -> строка через запятую)
-    - Логотип MED AVATAR и номер страницы внизу
-    - Заголовки и шапки таблиц не отрываются от данных (NOSPLIT + repeatRows=1)
-    """
+    """Export saved child measurements, including partially filled periods."""
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         lang = _get_request_lang(request)
-
-        def t(s):
-            return pdf_t(s, lang)
-
-        def fmt_num(val):
-            return str(val) if val not in (None, "") else t("Не указано")
-
-        def fmt_text(val):
-            if val in (None, "", []):
-                return t("Не указано")
-            if isinstance(val, list):
-                cleaned = ", ".join(str(x).strip() for x in val if str(x).strip())
-                return t(cleaned) if cleaned else t("Не указано")
-            return t(str(val).strip())
-
         child_profile = request.user.profile
-
-        completed_measurements = ChildMeasurement.objects.filter(
-            child=child_profile,
-            status='completed'
-        ).order_by('actual_date', 'scheduled_date')
-
-        if not completed_measurements.exists():
+        measurements = list(ChildMeasurement.objects.filter(child=child_profile).exclude(
+            physical_development={}, vital_signs={}, regime_and_behavior={},
+        ).order_by(Coalesce('actual_date', 'scheduled_date'), 'pk'))
+        if not measurements:
             return Response(
-                {"detail": t("Нет зафиксированных данных для формирования отчёта.")},
+                {"detail": pdf_label("Нет зафиксированных данных для формирования отчёта.", lang)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        regime_text_fields = ('sleep_quality', 'feeding_type', 'stool_frequency', 'urination_frequency', 'mood', 'activity')
+
+        def text_value(value):
+            if isinstance(value, list):
+                return ', '.join(str(item).strip() for item in value if str(item).strip())
+            return str(value).strip() if value is not None else ''
+
+        t = pdf_translator(lang, (
+            text_value((measurement.regime_and_behavior or {}).get(key))
+            for measurement in measurements for key in regime_text_fields
+        ))
+
+        def fmt_num(val):
+            return escape(str(val)) if val not in (None, "") else t("Не указано")
+
+        def fmt_text(val):
+            text = text_value(val) or "Не указано"
+            return escape(t(text, fallback=text))
 
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(
@@ -6226,18 +6264,20 @@ class DownloadPDFReportAPIView(APIView):
         elements.append(Paragraph(t("Документ содержит все зафиксированные показатели ребёнка по датам."), subtitle_style))
 
         # 2. Инфо о ребенке
-        first_rec = completed_measurements.first()
-        last_rec = completed_measurements.last()
+        first_rec = measurements[0]
+        last_rec = measurements[-1]
 
         start_dt = (first_rec.actual_date or first_rec.scheduled_date).strftime('%d.%m.%Y')
         end_dt = (last_rec.actual_date or last_rec.scheduled_date).strftime('%d.%m.%Y')
 
-        child_full_name = f"{getattr(child_profile, 'name', '')} {getattr(child_profile, 'lastname', '')}".strip() or t("Не указано")
+        child_full_name = ' '.join(filter(None, (child_profile.name, child_profile.lastname)))
+        if lang != 'ru':
+            child_full_name = transliterate_pdf_text(child_full_name)
         dob = getattr(child_profile, 'date_birth', None)
         dob_str = dob.strftime('%d.%m.%Y') if dob else t("Не указано")
 
         info_data = [
-            [Paragraph(f"<b>{t('Имя ребёнка')}</b>", cell_header_style), Paragraph(child_full_name, cell_body_style)],
+            [Paragraph(f"<b>{t('Имя ребёнка')}</b>", cell_header_style), Paragraph(escape(child_full_name) or t('Не указано'), cell_body_style)],
             [Paragraph(f"<b>{t('Дата рождения')}</b>", cell_header_style), Paragraph(dob_str, cell_body_style)],
             [Paragraph(f"<b>{t('Период наблюдения')}</b>", cell_header_style), Paragraph(f"{start_dt} – {end_dt}", cell_body_style)],
         ]
@@ -6276,7 +6316,7 @@ class DownloadPDFReportAPIView(APIView):
             Paragraph(t("ИМТ"), cell_header_style),
         ]]
 
-        for m in completed_measurements:
+        for m in measurements:
             d_str = (m.actual_date or m.scheduled_date).strftime('%d.%m.%Y')
             p = m.physical_development or {}
             phys_data.append([
@@ -6302,7 +6342,7 @@ class DownloadPDFReportAPIView(APIView):
             Paragraph(t("Частота дыхания (в мин)"), cell_header_style),
         ]]
 
-        for m in completed_measurements:
+        for m in measurements:
             d_str = (m.actual_date or m.scheduled_date).strftime('%d.%m.%Y')
             v = m.vital_signs or {}
             vitals_data.append([
@@ -6330,7 +6370,7 @@ class DownloadPDFReportAPIView(APIView):
             Paragraph(t("Активность"), cell_header_style),
         ]]
 
-        for m in completed_measurements:
+        for m in measurements:
             d_str = (m.actual_date or m.scheduled_date).strftime('%d.%m.%Y')
             r = m.regime_and_behavior or {}
             regime_data.append([
@@ -6354,13 +6394,14 @@ class DownloadPDFReportAPIView(APIView):
         buffer.seek(0)
 
         filename = f"report_child_{child_profile.id}_{date.today().strftime('%Y%m%d')}.pdf"
-        send_pdf_to_telegram_async(child_profile, pdf_bytes, filename, caption=t("📊 Отчёт наблюдений ребёнка (по замерам)"))
+        send_pdf_to_messengers_async(child_profile, pdf_bytes, filename, caption=t("📊 Отчёт наблюдений ребёнка (по замерам)"))
 
         return FileResponse(
             buffer,
             as_attachment=True,
             filename=filename,
-            content_type='application/pdf'
+            content_type='application/pdf',
+            headers={'Content-Language': lang, 'Vary': 'Accept-Language'},
         )
 
 class ChildIllnessSurveyCreateAPIView(APIView):
@@ -6735,7 +6776,7 @@ class DownloadIllnessReportPDFAPIView(APIView):
         buffer.seek(0)
 
         filename = f"illness_report_{child_profile.id}_{date.today().strftime('%Y%m%d')}.pdf"
-        send_pdf_to_telegram_async(
+        send_pdf_to_messengers_async(
             child_profile,
             pdf_bytes,
             filename,
@@ -6955,12 +6996,19 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     medication_stats = calculate_monthly_medication_stats(profile, report_at)
 
     t = pdf_translator(lang, [
-        *(p_table[key] for key in ('gender', 'age', 'height_weight', 'bmi', 'smoking', 'chronic_diseases', 'drugs')),
+        *(p_table[key] for key in (
+            'gender', 'age', 'height_weight', 'bmi', 'smoking', 'chronic_diseases', 'drugs', 'place_of_residence',
+        )),
         *(item[key] for item in analyses for key in ('title', 'result')),
         report_scales_obj.brief_summary, report_scales_obj.dynamics_analysis,
         report_scales_obj.norms_comparison, report_scales_obj.personal_recommendations,
         diet_text, rec_text,
     ])
+    full_name = p_table['full_name']
+    residence = p_table['place_of_residence']
+    if lang != 'ru':
+        full_name = pdf_label(full_name, lang) if full_name == 'Данные не указаны' else transliterate_pdf_text(full_name)
+        residence = transliterate_pdf_text(t(residence, fallback=residence))
 
     def paragraph(text, style):
         return Paragraph(escape(str(text)), style)
@@ -7019,7 +7067,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     elements.append(paragraph(t("Персональные данные"), section_style))
 
     table1_data = [
-        [paragraph(t("Имя Фамилия Отчество"), cell_style), paragraph(t(p_table['full_name'], fallback=p_table['full_name']), cell_style)],
+        [paragraph(t("Имя Фамилия Отчество"), cell_style), paragraph(full_name, cell_style)],
         [paragraph(t("Пол"), cell_style), paragraph(t(p_table["gender"]), cell_style)],
         [paragraph(t("Возраст"), cell_style), paragraph(t(p_table['age'], fallback=p_table['age'].split()[0]), cell_style)],
         [paragraph(t("Рост / Вес"), cell_style), paragraph(t(p_table['height_weight'], fallback=p_table['height_weight'].replace(' см', ' cm').replace(' кг', ' kg')), cell_style)],
@@ -7040,7 +7088,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         [paragraph(t("Хронические неинфекционные заболевания"), cell_style), paragraph(t(p_table["chronic_diseases"]), cell_style)],
         [paragraph(t("Приём лекарств"), cell_style), paragraph(t(p_table["drugs"]), cell_style)],
         [paragraph(t("Группа крови и резус-фактор"), cell_style), paragraph(t(p_table['blood_group'], fallback=p_table['blood_group']), cell_style)],
-        [paragraph(t("Место проживания"), cell_style), paragraph(t(p_table['place_of_residence'], fallback=p_table['place_of_residence']), cell_style)],
+        [paragraph(t("Место проживания"), cell_style), paragraph(residence, cell_style)],
     ]
     t2 = Table(table2_data, colWidths=[240, 275])
     t2.setStyle(TableStyle([
@@ -7101,12 +7149,19 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     if not stats:
         elements.append(paragraph(t("Данные о питании за выбранный период отсутствуют"), empty_style))
     else:
-        if any(pct is not None for pct in stats['percentages_list']):
-            elements.append(paragraph(t("График выполнения нормы питания"), section_style))
-            elements.append(
-                build_medication_chart(stats["dates_list"], stats["percentages_list"], allow_over_100=True)
-            )
-            elements.append(Spacer(1, 10))
+        dates = stats['dates_list']
+        percentages = stats['percentages_list']
+        daily_calories = stats['daily_calories']
+        elements.append(paragraph(t("График выполнения нормы питания"), section_style))
+        elements.append(build_medication_chart(dates, percentages, allow_over_100=True, recorded_dates=daily_calories))
+        entries_without_goal = [
+            f"{day:%d.%m} — {t('{value} ккал', value=f'{daily_calories[day]:g}')}"
+            for day, percentage in zip(dates, percentages) if percentage is None and day in daily_calories
+        ]
+        if entries_without_goal:
+            legend = t('Оранжевые отметки — записи без сохранённой цели на эту дату')
+            elements.append(paragraph(f"{legend}. {' · '.join(entries_without_goal)}", body_text_style))
+        elements.append(Spacer(1, 10))
 
         elements.append(paragraph(t("Статистика"), section_style))
         avg = stats["averages"]
@@ -7225,7 +7280,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     buffer.seek(0)
 
     filename = f"medavatar_report_{profile.id}_{date.today().strftime('%Y%m%d')}.pdf"
-    send_pdf_to_telegram_async(profile, pdf_bytes, filename, caption=t("📄 Ваш общий PDF-отчёт MED AVATAR"))
+    send_pdf_to_messengers_async(profile, pdf_bytes, filename, caption=t("📄 Ваш общий PDF-отчёт MED AVATAR"))
 
     return FileResponse(
         buffer, as_attachment=True, filename=filename, content_type='application/pdf',
@@ -7272,7 +7327,7 @@ from .serializers import (
     DoctorWithdrawalListSerializer,
     DoctorWithdrawalDetailSerializer,
     ClientCreateConsultationSerializer,
-    ClientPayConsultationSerializer,
+    ClientConsultationPaymentResponseSerializer,
     ClientCallResponseSerializer,
     ClientReviewConsultationSerializer,
     ConsultationMessageSerializer,
@@ -7477,6 +7532,10 @@ class DoctorConsultationChatAPIView(APIView):
             )
 
         consultation = get_object_or_404(Consultation, id=consultation_id, doctor=doctor)
+        if consultation.status in ('waiting_payment', 'payment_processing') or (
+            consultation.status == 'active' and not consultation.is_paid
+        ):
+            return Response({'code': 'payment_required'}, status=status.HTTP_409_CONFLICT)
         consultation.messages.filter(sender_role='client', is_read=False).update(is_read=True)
 
         client_parts = [p for p in (consultation.client.lastname, consultation.client.name, consultation.client.middle_name) if p]
@@ -7977,127 +8036,158 @@ class DoctorOwnReviewsAPIView(APIView):
 # 2. ЭКРАН 4: ОПЛАТА КОНСУЛЬТАЦИИ (ТЕСТОВЫЙ РЕЖИМ -> ОТКРЫТИЕ ЧАТА)
 # ==============================================================================
 
-class ClientPayConsultationMockAPIView(APIView):
+CONSULTATION_ID_SWAGGER_PARAM = openapi.Parameter(
+    'consultation_id', openapi.IN_PATH, type=openapi.TYPE_INTEGER, required=True,
+    description='ID консультации из ответа `POST /api/client/consultations/create`.',
+)
+
+
+class ClientPayConsultationAPIView(APIView):
+    """Create a YooKassa checkout and return the verified consultation payment status."""
+
     permission_classes = [IsAuthenticated]
+
+    def _consultation(self, request, consultation_id):
+        return get_object_or_404(Consultation.objects.select_related('doctor'), pk=consultation_id, client__username=request.user)
+
+    def _response(self, consultation, payment=None, *, created=False):
+        return Response({
+            'message': 'Оплата прошла успешно. Чат со специалистом открыт.' if consultation.is_paid else 'Ожидается оплата.',
+            'consultation_id': consultation.pk,
+            'status': consultation.status,
+            'is_paid': consultation.is_paid,
+            'room_name': consultation.room_name if consultation.is_paid else None,
+            'payment_id': str(payment.pk) if payment else None,
+            'payment_status': payment.status if payment else None,
+            'confirmation_url': payment.confirmation_url if payment else '',
+            'price': int(payment.amount) if payment else consultation.price_for_client,
+            'test_mode': payment.test_mode if payment else None,
+        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+    def _replace_doctor(self, request, consultation):
+        replacement = match_online_doctor_with_ai(
+            profile=consultation.client, complaint_text=consultation.initial_complaint,
+            filename=consultation.initial_file.name if consultation.initial_file else None,
+            file_obj=consultation.initial_file or None, exclude_doctor_ids=[consultation.doctor_id],
+        )
+        with transaction.atomic():
+            current = Consultation.objects.select_for_update().get(pk=consultation.pk)
+            if current.status != 'waiting_payment' or current.payments.filter(status__in=OPEN_STATUSES).exists():
+                return None
+            if current.doctor_id != consultation.doctor_id:
+                replacement = current.doctor
+            elif replacement:
+                current.doctor = replacement
+                current.price_for_client = replacement.consultation_price
+                current.commission_percent = replacement.service_commission_percent
+                current.doctor_earning = replacement.doctor_payout
+                current.save(update_fields=['doctor', 'price_for_client', 'commission_percent', 'doctor_earning'])
+            else:
+                current.status = 'cancelled'
+                current.save(update_fields=['status'])
+                return Response({
+                    'doctor_found': False, 'doctor_replaced': False,
+                    'title': 'Подходящий врач сейчас не найден',
+                    'message': 'Выбранный врач недоступен, а других подходящих специалистов онлайн сейчас нет.',
+                }, status=status.HTTP_409_CONFLICT)
+        return Response({
+            'doctor_found': True, 'doctor_replaced': True,
+            'title': 'Выбранный врач недоступен',
+            'message': 'Мы подобрали для вас другого свободного специалиста. Подтвердите оплату.',
+            'consultation_id': current.pk, 'status': current.status, 'price': current.price_for_client,
+            'price_display': f'{current.price_for_client:,}'.replace(',', ' ') + ' ₽',
+            'doctor': {
+                'id': replacement.pk, 'full_name': replacement.full_name,
+                'specialization': replacement.specialization,
+                'photo': request.build_absolute_uri(replacement.photo.url) if replacement.photo else None,
+                'rating': replacement.rating,
+                'reviews_count': replacement.doctor_consultations.filter(rating__isnull=False).count(),
+            },
+        }, status=status.HTTP_409_CONFLICT)
 
     @swagger_auto_schema(
         tags=["Клиент: Онлайн-консультации"],
-        operation_summary="Оплатить консультацию (тестовый режим) и открыть чат",
-        request_body=ClientPayConsultationSerializer,
+        operation_summary='Создать счёт ЮKassa за консультацию',
+        operation_description=(
+            'После подбора врача отправьте POST с пустым телом и токеном клиента. '
+            'Сервер берёт стоимость из консультации. Если в ответе заполнено `confirmation_url`, '
+            'откройте эту ссылку.\n\n'
+            'После оплаты ЮKassa вернёт пользователя на страницу фронта с `consultation_id` и `payment_id`. '
+            'Для проверки используйте `GET /api/client/consultations/{consultation_id}/pay`. '
+            'В тестовом и боевом режимах подходит токен аккаунта, полученный при входе через браузер, Telegram или MAX.'
+        ),
+        manual_parameters=[CONSULTATION_ID_SWAGGER_PARAM],
+        request_body=no_body,
         responses={
-            status.HTTP_200_OK: "Оплата прошла успешно, чат открыт",
-            status.HTTP_409_CONFLICT: "Врач перешёл в Offline (подобран другой врач или врач не найден)",
-            status.HTTP_503_SERVICE_UNAVAILABLE: "Сервис подбора врача временно недоступен",
-        }
+            200: openapi.Response('Текущее состояние ранее созданного счёта.', ClientConsultationPaymentResponseSerializer),
+            201: openapi.Response('Создан счёт ЮKassa.', ClientConsultationPaymentResponseSerializer),
+            401: 'Требуется действующий токен клиента.',
+            404: 'Консультация отсутствует или принадлежит другому аккаунту.',
+            409: (
+                '`consultation_unavailable` — консультация недоступна для оплаты. '
+                'При `doctor_replaced: true` покажите нового врача и обновлённую `price`, затем повторите POST '
+                'после согласия клиента. При `doctor_found: false` подходящего врача сейчас нет.'
+            ),
+            502: '`payment_provider_error` — ошибка запроса или проверки ответа ЮKassa.',
+            503: '`payment_unavailable` — оплата недоступна с текущими настройками.',
+        },
     )
-    @translate_api_response(fields=['doctor.full_name', 'doctor.specialization'])
     def post(self, request, consultation_id):
-        profile = request.user.profile
-        consultation = get_object_or_404(
-            Consultation.objects.select_related('doctor'),
-            id=consultation_id,
-            client=profile
-        )
+        consultation = self._consultation(request, consultation_id)
+        if consultation.is_paid and consultation.status == 'active':
+            return self._response(consultation, consultation.payments.order_by('-created_at').first())
+        if consultation.status not in ('waiting_payment', 'payment_processing'):
+            return Response({'code': 'consultation_unavailable'}, status=status.HTTP_409_CONFLICT)
+        if (
+            consultation.status == 'waiting_payment'
+            and not consultation.payments.filter(status__in=OPEN_STATUSES).exists()
+            and not doctor_can_take_consultation(consultation.doctor, consultation)
+        ):
+            replacement = self._replace_doctor(request, consultation)
+            if replacement is not None:
+                return replacement
+        try:
+            payment, created = checkout_consultation(consultation)
+        except ConsultationPaymentConflict:
+            return Response({'code': 'consultation_unavailable'}, status=status.HTTP_409_CONFLICT)
+        except (CheckoutUnavailable, PaymentVerificationError, RequestException, ValueError) as error:
+            return payment_error(error)
+        consultation.refresh_from_db()
+        return self._response(consultation, payment, created=created)
 
-        if consultation.status == 'completed':
-            return Response({"error": "Эта консультация уже завершена."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if consultation.status == 'cancelled':
-            return Response({"error": "Эта консультация была отменена."}, status=status.HTTP_400_BAD_REQUEST)
-
-        serializer = ClientPayConsultationSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        payment_method = serializer.validated_data.get('payment_method', 'card')
-
-        if consultation.status == 'waiting_payment':
-            doctor = consultation.doctor
-            doctor.refresh_from_db()
-
-            is_doctor_busy = Consultation.objects.filter(
-                doctor=doctor,
-                status='active'
-            ).exclude(id=consultation.id).exists()
-
-            # Повторная проверка перед оплатой: врач ушёл в Offline / отключен / занят
-            if not doctor.is_online or not doctor.is_active or is_doctor_busy:
-                filename = consultation.initial_file.name if consultation.initial_file else None
-                replacement_doctor = match_online_doctor_with_ai(
-                    profile=profile,
-                    complaint_text=consultation.initial_complaint,
-                    filename=filename,
-                    file_obj=consultation.initial_file if consultation.initial_file else None,
-                    exclude_doctor_ids=[doctor.id]
-                )
-
-                if replacement_doctor:
-                    consultation.doctor = replacement_doctor
-                    consultation.price_for_client = replacement_doctor.consultation_price
-                    consultation.commission_percent = replacement_doctor.service_commission_percent
-                    consultation.doctor_earning = replacement_doctor.doctor_payout
-                    consultation.save(update_fields=[
-                        'doctor', 'price_for_client', 'commission_percent', 'doctor_earning'
-                    ])
-
-                    doctor_photo_url = (
-                        request.build_absolute_uri(replacement_doctor.photo.url)
-                        if replacement_doctor.photo else None
-                    )
-                    reviews_count = Consultation.objects.filter(
-                        doctor=replacement_doctor,
-                        rating__isnull=False
-                    ).count()
-
-                    return Response({
-                        "doctor_found": True,
-                        "doctor_replaced": True,
-                        "title": "Выбранный врач перешёл в Offline",
-                        "message": "Мы подобрали для вас другого свободного специалиста. Подтвердите оплату.",
-                        "consultation_id": consultation.id,
-                        "status": consultation.status,
-                        "price": consultation.price_for_client,
-                        "price_display": f"{consultation.price_for_client:,}".replace(",", " ") + " ₽",
-                        "doctor": {
-                            "id": replacement_doctor.id,
-                            "full_name": replacement_doctor.full_name,
-                            "specialization": replacement_doctor.specialization,
-                            "photo": doctor_photo_url,
-                            "rating": replacement_doctor.rating,
-                            "reviews_count": reviews_count,
-                            "experience_display": replacement_doctor.experience_display,
-                        }
-                    }, status=status.HTTP_409_CONFLICT)
-
-                # Свободной замены нет — отменяем заявку, чат не открываем
-                consultation.status = 'cancelled'
-                consultation.save(update_fields=['status'])
-                return Response({
-                    "doctor_found": False,
-                    "doctor_replaced": False,
-                    "title": "Подходящий врач сейчас не найден",
-                    "message": "Выбранный врач перешёл в Offline, а других подходящих специалистов онлайн сейчас нет."
-                }, status=status.HTTP_409_CONFLICT)
-
-            # Врач всё ещё Online и свободен — подтверждаем оплату и открываем чат
-            consultation.status = 'active'
-            consultation.is_paid = True
-            consultation.payment_method = payment_method
-            consultation.save(update_fields=['status', 'is_paid', 'payment_method'])
-
-            if not consultation.messages.exists() and (consultation.initial_complaint or consultation.initial_file):
-                ConsultationMessage.objects.create(
-                    consultation=consultation,
-                    sender_role='client',
-                    text=consultation.initial_complaint,
-                    file_attachment=consultation.initial_file
-                )
-
-        return Response({
-            "message": "Оплата прошла успешно. Чат со специалистом открыт.",
-            "consultation_id": consultation.id,
-            "status": consultation.status,
-            "is_paid": consultation.is_paid,
-            "room_name": consultation.room_name,
-        }, status=status.HTTP_200_OK)
+    @swagger_auto_schema(
+        tags=["Клиент: Онлайн-консультации"],
+        operation_summary='Проверить оплату консультации',
+        operation_description=(
+            'После возврата из ЮKassa передайте `consultation_id` в пути и токен клиента, создавшего консультацию. '
+            'Подходит токен этого аккаунта из браузера, Telegram или MAX. Бэкенд сверит открытый счёт с ЮKassa. '
+            'Если средства зарезервированы и врач ещё доступен, '
+            'бэкенд подтвердит списание и откроет чат. Если врач стал недоступен, бэкенд отменит резерв.\n\n'
+            '- При `is_paid: true` и `status: active` откройте чат через '
+            '`GET /api/client/consultations/{consultation_id}/chat`.\n'
+            '- При `payment_status: pending` или `creating` повторите запрос через несколько секунд.\n'
+            '- При `payment_status: canceled` или `refunded` покажите итог платежа.\n\n'
+            'Сверка работает и без вебхука.'
+        ),
+        manual_parameters=[CONSULTATION_ID_SWAGGER_PARAM],
+        responses={
+            200: ClientConsultationPaymentResponseSerializer,
+            401: 'Требуется действующий токен клиента.',
+            404: 'Консультация отсутствует или принадлежит другому аккаунту.',
+            502: '`payment_provider_error` — ошибка запроса или проверки ответа ЮKassa.',
+            503: '`payment_unavailable` — сверка недоступна с текущими настройками.',
+        },
+    )
+    def get(self, request, consultation_id):
+        consultation = self._consultation(request, consultation_id)
+        payment = consultation.payments.order_by('-created_at').first()
+        if payment and payment.provider_payment_id and payment.status in OPEN_STATUSES:
+            try:
+                payment = refresh_consultation_payment(payment)
+            except (CheckoutUnavailable, PaymentVerificationError, RequestException, ValueError) as error:
+                return payment_error(error)
+            consultation.refresh_from_db()
+        return self._response(consultation, payment)
 
 
 # ==============================================================================
@@ -8131,6 +8221,10 @@ class ClientConsultationChatAPIView(APIView):
             id=consultation_id,
             client=profile
         )
+        if consultation.status in ('waiting_payment', 'payment_processing') or (
+            consultation.status == 'active' and not consultation.is_paid
+        ):
+            return Response({'code': 'payment_required'}, status=status.HTTP_409_CONFLICT)
 
         # Помечаем сообщения от врача и системы как прочитанные клиентом
         consultation.messages.filter(sender_role__in=['doctor', 'system'], is_read=False).update(is_read=True)

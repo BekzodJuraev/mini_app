@@ -1,0 +1,276 @@
+import ast
+import hashlib
+import hmac
+import json
+from datetime import date, timedelta
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+
+from django.contrib.auth.models import User
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
+from django_q.models import Schedule
+from rest_framework.authtoken.models import Token
+from rest_framework.test import APIClient
+
+from . import max_bot, tasks
+from .models import Drugs, Notification_drugs, Profile
+from .services import schedule_all_morning_reminders
+
+
+BOT_TOKEN = 'max-test-bot-token'
+
+
+def max_launch(max_id, since=timedelta()):
+    fields = {
+        'auth_date': str(int((timezone.now() - since).timestamp())),
+        'query_id': 'test-max-launch',
+        'user': json.dumps({'id': max_id, 'first_name': 'Тест + MAX'}, ensure_ascii=False),
+    }
+    secret = hmac.digest(b'WebAppData', BOT_TOKEN.encode(), 'sha256')
+    check_string = '\n'.join(f'{key}={value}' for key, value in sorted(fields.items()))
+    fields['hash'] = hmac.new(secret, check_string.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+@patch('config.MAX_BOT', BOT_TOKEN)
+class MaxAuthTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('messenger-qa', password='test-account-password')
+        self.profile = Profile.objects.bulk_create([Profile(
+            username=self.user, name='Общий профиль', telegram_id=1234, health_system={'Иммунная система': 8},
+        )])[0]
+        self.client = APIClient()
+        self.telegram = APIClient()
+        self.token = Token.objects.create(user=self.user).key
+        self.telegram.credentials(HTTP_AUTHORIZATION=f'Token {self.token}')
+        self.max_id = 6000000001
+
+    def login(self, **fields):
+        return self.client.post('/api/login', {
+            'login': self.user.username, 'password': 'test-account-password', **fields,
+        }, format='json')
+
+    @patch('backend.update.Thread')
+    def test_links_max_for_delivery_and_returns_the_same_account_token(self, start_analysis):
+        response = self.login(init_data=max_launch(self.max_id))
+        self.assertEqual(response.status_code, 200)
+        start_analysis.assert_not_called()
+        self.assertEqual(response.data['token'], self.token)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.max_id, self.max_id)
+        self.assertEqual(self.profile.telegram_id, 1234)
+        max_client = APIClient()
+        max_client.credentials(HTTP_AUTHORIZATION=f'Token {response.data["token"]}')
+        self.assertEqual(max_client.get('/api/profile/healthsystem').data['name'], 'Общий профиль')
+        self.assertEqual(max_client.post('/api/logout').status_code, 200)
+        self.assertEqual(max_client.get('/api/profile/healthsystem').status_code, 401)
+        self.assertEqual(self.telegram.get('/api/profile/healthsystem').status_code, 401)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.telegram_id, 1234)
+        self.assertEqual(self.profile.max_id, self.max_id)
+
+    def test_telegram_login_updates_telegram_recipient_and_keeps_max_binding(self):
+        self.assertEqual(self.login(init_data=max_launch(self.max_id)).status_code, 200)
+        response = self.login(telegram_id=5678)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['token'], self.token)
+        for fields in ({}, {'telegram_id': None}, {'telegram_id': 0}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.login(**fields).status_code, 200)
+                self.profile.refresh_from_db()
+                self.assertEqual(self.profile.telegram_id, 5678)
+        self.assertEqual(self.login(telegram_id=9999, password='wrong-password').status_code, 401)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.telegram_id, 5678)
+        self.assertEqual(self.profile.max_id, self.max_id)
+
+    def test_rejects_bad_launch_and_max_id_already_linked_to_other_user(self):
+        self.assertEqual(self.client.post('/api/login', {'init_data': max_launch(self.max_id)}, format='json').status_code, 400)
+        valid = max_launch(self.max_id)
+        for launch in (valid.replace(str(self.max_id), '7000000001'), valid + '&auth_date=1',
+                       max_launch(self.max_id, since=timedelta(hours=2))):
+            with self.subTest(launch=launch):
+                response = self.login(init_data=launch)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.data['code'], 'invalid_max_init_data')
+        self.profile.refresh_from_db()
+        self.assertIsNone(self.profile.max_id)
+
+        other_user = User.objects.create_user('different-account')
+        other_profile = Profile.objects.bulk_create([Profile(username=other_user, max_id=self.max_id)])[0]
+        response = self.login(init_data=valid, telegram_id=9999)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(Profile.objects.get(max_id=self.max_id).pk, other_profile.pk)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.telegram_id, 1234)
+        self.assertIsNone(self.profile.max_id)
+
+    def test_basic_login_works_without_configuring_max_bot(self):
+        with patch('config.MAX_BOT', ''):
+            self.assertEqual(self.login().status_code, 200)
+            response = self.login(init_data=max_launch(self.max_id))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data['code'], 'max_unavailable')
+
+    @patch('backend.serializers.Thread')
+    @patch('backend.update.Thread')
+    def test_new_max_account_can_complete_existing_profile_registration(self, *_):
+        client = APIClient()
+        response = client.post('/api/register/first', {
+            'login': 'max-only-qa', 'email': 'qa-max@example.invalid',
+            'password': 'test-account-password', 'password2': 'test-account-password',
+        }, format='json')
+        self.assertEqual(response.status_code, 201)
+        response = client.post('/api/login', {
+            'init_data': max_launch(self.max_id), 'login': 'max-only-qa', 'password': 'test-account-password',
+        }, format='json')
+        self.assertEqual(response.status_code, 200)
+        pending_profile = Profile.objects.get(username__username='max-only-qa')
+        self.assertEqual(pending_profile.max_id, self.max_id)
+        self.assertIsNone(pending_profile.date_birth)
+        client.credentials(HTTP_AUTHORIZATION=f'Token {response.data["token"]}')
+        response = client.post('/api/register/second', {
+            'name': 'Дарья', 'lastname': 'Фамилия', 'middle_name': 'Отчество', 'gender': 'female',
+            'place_of_residence': 'Москва', 'date_birth': date(1990, 1, 1), 'height': 165, 'weight': 60,
+            'recent_smoke': 'no', 'now_smoke': 'no',
+        }, format='json')
+        self.assertEqual(response.status_code, 201)
+        profile = Profile.objects.get(username__username='max-only-qa')
+        self.assertEqual(profile.pk, pending_profile.pk)
+        self.assertFalse(profile.telegram_id)
+        self.assertEqual(profile.max_id, self.max_id)
+
+
+@patch('config.MAX_BOT', BOT_TOKEN)
+class MessengerNotificationTests(TestCase):
+    def create_profile(self, name, telegram_id=None, max_id=None):
+        user = User.objects.create(username=name)
+        return Profile.objects.bulk_create([
+            Profile(username=user, telegram_id=telegram_id, max_id=max_id, timezone='Asia/Tashkent'),
+        ])[0]
+
+    @patch('backend.tasks.max_bot.send_message')
+    @patch('backend.tasks.bot.send_message')
+    def test_delivers_by_linked_channel_without_confusing_overlapping_ids(self, telegram, max_send):
+        tg_only = self.create_profile('telegram-only', telegram_id=101)
+        max_only = self.create_profile('max-only', max_id=101)
+        both = self.create_profile('both-platforms', telegram_id=202, max_id=303)
+        for profile, tg_id, max_id in ((tg_only, 101, None), (max_only, None, 101), (both, 202, 303)):
+            with self.subTest(profile=profile.pk):
+                telegram.reset_mock()
+                max_send.reset_mock()
+                tasks.send_user_notification(None, 'Напоминание', profile_id=profile.pk)
+                if tg_id:
+                    telegram.assert_called_once_with(chat_id=tg_id, text='Напоминание', parse_mode='Markdown')
+                else:
+                    telegram.assert_not_called()
+                if max_id:
+                    max_send.assert_called_once_with(max_id, 'Напоминание')
+                else:
+                    max_send.assert_not_called()
+
+    @patch('backend.tasks.max_bot.send_message')
+    @patch('backend.tasks.bot.send_message')
+    def test_channel_failure_does_not_block_other_channel(self, telegram, max_send):
+        profile = self.create_profile('both-failure', telegram_id=202, max_id=303)
+        telegram.side_effect = TimeoutError
+        with self.assertLogs('backend.tasks', level='WARNING'):
+            tasks.send_user_notification(None, 'Напоминание', profile_id=profile.pk)
+        max_send.assert_called_once_with(303, 'Напоминание')
+
+        telegram.side_effect = None
+        max_send.side_effect = TimeoutError
+        with self.assertLogs('backend.tasks', level='WARNING'):
+            tasks.send_user_notification(None, 'Напоминание', profile_id=profile.pk)
+        self.assertEqual(telegram.call_count, 2)
+
+    @patch('backend.tasks.max_bot.send_message')
+    @patch('backend.tasks.bot.send_message')
+    def test_scheduler_stores_profile_id_and_keeps_one_job_for_both_channels(self, telegram, max_send):
+        profile = self.create_profile('both-scheduled', telegram_id=202, max_id=303)
+        max_only = self.create_profile('max-scheduled', max_id=404)
+        Profile.objects.filter(pk=max_only.pk).update(timezone=None)
+        Schedule.objects.create(name='calories_morning_202', func='backend.tasks.send_morning_food_reminder', args='202')
+        for _ in range(2):
+            schedule_all_morning_reminders()
+        jobs = Schedule.objects.filter(func='backend.tasks.send_morning_food_reminder').order_by('pk')
+        self.assertEqual(jobs.count(), 2)
+        self.assertEqual([ast.literal_eval(job.kwargs)['profile_id'] for job in jobs], [profile.pk, max_only.pk])
+
+        job = jobs.get(name=f'calories_morning_profile_{profile.pk}')
+        Profile.objects.filter(pk=profile.pk).update(telegram_id=None)
+        tasks.send_morning_food_reminder(**ast.literal_eval(job.kwargs))
+        telegram.assert_not_called()
+        self.assertEqual(max_send.call_args.args[0], 303)
+
+    @patch('backend.tasks.max_bot.send_message')
+    @patch('backend.tasks.bot.send_message')
+    def test_scheduled_medication_reminder_uses_max_for_max_only_profile(self, telegram, max_send):
+        profile = self.create_profile('max-medication', max_id=404)
+        course = Drugs.objects.bulk_create([Drugs(
+            profile=profile, name='Тестовый препарат', catigories='Тест', day=1, time_day=1, intake='Тест',
+        )])[0]
+        Notification_drugs.objects.bulk_create([Notification_drugs(drugs=course, time='12:30')])
+        schedule_all_morning_reminders()
+
+        job = Schedule.objects.get(func='backend.tasks.send_medication_reminder')
+        tasks.send_medication_reminder(*ast.literal_eval(job.args), **ast.literal_eval(job.kwargs))
+        telegram.assert_not_called()
+        self.assertEqual(max_send.call_args.args[0], 404)
+        self.assertIn(course.name, max_send.call_args.args[1])
+
+    @patch('backend.tasks.max_bot.send_message')
+    @patch('backend.tasks.bot.send_message')
+    def test_legacy_telegram_task_and_empty_max_configuration_are_compatible(self, telegram, max_send):
+        profile = self.create_profile('legacy-telegram', telegram_id=202, max_id=303)
+        tasks.send_morning_food_reminder(202)
+        telegram.assert_called_once()
+        max_send.assert_not_called()
+        with patch('config.MAX_BOT', ''):
+            tasks.send_morning_food_reminder(profile_id=profile.pk)
+        self.assertEqual(telegram.call_count, 2)
+        max_send.assert_not_called()
+
+    @patch('backend.tasks.Thread')
+    @patch('backend.tasks.max_bot.send_pdf')
+    @patch('backend.tasks.bot.send_document')
+    def test_pdf_delivery_uses_both_linked_messengers(self, telegram, max_send, thread):
+        profile = self.create_profile('pdf-both', telegram_id=202, max_id=303)
+        tasks.send_pdf_to_messengers_async(profile, b'%PDF', 'report.pdf', 'Отчёт')
+        telegram.assert_not_called()
+        thread.call_args.kwargs['target']()
+        self.assertEqual(telegram.call_args.kwargs['chat_id'], 202)
+        max_send.assert_called_once_with(303, b'%PDF', 'report.pdf', 'Отчёт')
+
+
+@patch('config.MAX_BOT', BOT_TOKEN)
+class MaxBotClientTests(SimpleTestCase):
+    @patch('backend.max_bot.requests.post')
+    def test_sends_message_to_max_user_id_using_bot_token(self, post):
+        post.return_value.status_code = 200
+        max_bot.send_message(6000000001, 'Напоминание')
+        self.assertEqual(post.call_args.args[0], 'https://platform-api2.max.ru/messages')
+        self.assertEqual(post.call_args.kwargs['params'], {'user_id': 6000000001})
+        self.assertEqual(post.call_args.kwargs['headers'], {'Authorization': BOT_TOKEN})
+
+    @patch('backend.max_bot.sleep')
+    @patch('backend.max_bot.requests.post')
+    def test_retries_attachment_while_max_processes_uploaded_pdf(self, post, sleep):
+        def reply(status_code, body):
+            response = Mock(status_code=status_code)
+            response.json.return_value = body
+            return response
+
+        upload_url = 'https://omu.okcdn.ru/upload.do?sig=example'
+        post.side_effect = [
+            reply(200, {'url': upload_url}), reply(200, {'token': 'file-token'}),
+            reply(400, {'code': 'attachment.not.ready'}), reply(200, {}),
+        ]
+        max_bot.send_pdf(303, b'%PDF', 'report.pdf', 'Отчёт')
+        request_upload = post.call_args_list[1]
+        self.assertEqual(request_upload.args[0], upload_url)
+        self.assertEqual(request_upload.kwargs['files']['data'], ('report.pdf', b'%PDF', 'application/pdf'))
+        self.assertNotIn('headers', request_upload.kwargs)
+        self.assertEqual(post.call_args.kwargs['json']['attachments'][0]['payload']['token'], 'file-token')
+        sleep.assert_called_once_with(0.5)

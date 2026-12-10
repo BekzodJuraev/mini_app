@@ -1,28 +1,27 @@
+import logging
 import zoneinfo
 from datetime import datetime, timedelta
-from django_q.tasks import schedule, async_task
-from django_q.models import Schedule
-from .models import Profile
 
-
-import zoneinfo
-from datetime import datetime, timedelta
+from django.db.models import Q
 from django_q.tasks import schedule
 from django_q.models import Schedule
-from .models import Profile,Drugs
+
+import config
+from .models import Drugs, NotificationFemale, Profile
+from .profile_time import get_profile_timezone
+
+
+logger = logging.getLogger(__name__)
 
 
 def schedule_all_morning_reminders():
-    profiles = Profile.objects.filter(timezone__isnull=False)
+    connected = Q(telegram_id__gt=0, timezone__isnull=False)
+    if config.MAX_BOT:
+        connected |= Q(max_id__isnull=False)
+    profiles = Profile.objects.filter(connected, username__is_active=True)
 
     for profile in profiles:
-        user_tz_str = profile.timezone
-        try:
-            user_tz = zoneinfo.ZoneInfo(user_tz_str)
-        except:
-            user_tz = zoneinfo.ZoneInfo("Europe/Moscow")
-
-        now_user = datetime.now(user_tz)
+        now_user = datetime.now(get_profile_timezone(profile))
         today = now_user.date()
 
         # Вспомогательная функция для расчета времени отправки
@@ -32,35 +31,19 @@ def schedule_all_morning_reminders():
                 target_time += timedelta(days=1)
             return target_time.astimezone(zoneinfo.ZoneInfo("UTC"))
 
-        # --- БЛОК 2 И 3: ПРИВЫЧКИ ---
-        task_habit_remind = f"habit_remind_{profile.telegram_id}"
-        task_habit_check = f"habit_check_{profile.telegram_id}"
-
-        Schedule.objects.filter(name=task_habit_remind).delete()
-        Schedule.objects.filter(name=task_habit_check).delete()
-
-        if profile.notification_habit:
-            schedule('backend.tasks.send_habit_confirmation', profile.telegram_id, name=task_habit_remind,
-                     schedule_type=Schedule.ONCE, next_run=get_utc_run_time(12, 5))
-
-            schedule('backend.tasks.send_habit_not_finished_warning', profile.telegram_id, name=task_habit_check,
-                     schedule_type=Schedule.ONCE, next_run=get_utc_run_time(20, 0))
-
-        # --- БЛОК 4: КАЛОРИИ И ПИТАНИЕ ---
-        task_calories = f"calories_morning_{profile.telegram_id}"
-        Schedule.objects.filter(name=task_calories).delete()
-
-        if profile.notification_calories:
-            schedule('backend.tasks.send_morning_food_reminder', profile.telegram_id, name=task_calories,
-                     schedule_type=Schedule.ONCE, next_run=get_utc_run_time(8, 0))
-
-        # --- БЛОК: НАПОМИНАНИЯ О ЗДОРОВЬЕ ---
-        task_health = f"health_morning_{profile.telegram_id}"
-        Schedule.objects.filter(name=task_health).delete()
-
-        if profile.notification_health:
-            schedule('backend.tasks.send_health_reminder', profile.telegram_id, name=task_health,
-                     schedule_type=Schedule.ONCE, next_run=get_utc_run_time(8, 0))
+        reminders = (
+            ('habit_remind', 'send_habit_confirmation', profile.notification_habit, 12, 5),
+            ('habit_check', 'send_habit_not_finished_warning', profile.notification_habit, 20, 0),
+            ('calories_morning', 'send_morning_food_reminder', profile.notification_calories, 8, 0),
+            ('health_morning', 'send_health_reminder', profile.notification_health, 8, 0),
+        )
+        for prefix, function, enabled, hour, minute in reminders:
+            name = f'{prefix}_profile_{profile.pk}'
+            func = f'backend.tasks.{function}'
+            Schedule.objects.filter(func=func, name__in=(name, f'{prefix}_{profile.telegram_id}')).delete()
+            if enabled:
+                schedule(func, profile_id=profile.pk, name=name, schedule_type=Schedule.ONCE,
+                         next_run=get_utc_run_time(hour, minute))
 
         # --- БЛОК: ЖЕНСКИЙ КАЛЕНДАРЬ ---
         # Сначала очищаем старые задачи на сегодня для этого пользователя
@@ -81,9 +64,10 @@ def schedule_all_morning_reminders():
                     task_female = f"female_notif_{f_notif.id}_{today}"
                     schedule(
                         'backend.tasks.send_female_health_reminder',
-                        profile.telegram_id,
+                        None,
                         f_notif.title,
                         f_notif.description,
+                        profile_id=profile.pk,
                         name=task_female,
                         schedule_type=Schedule.ONCE,
                         next_run=get_utc_run_time(8, 0)
@@ -120,12 +104,13 @@ def schedule_all_morning_reminders():
                     # А) Основное напоминание
                     schedule(
                         'backend.tasks.send_medication_reminder',
-                        profile.telegram_id,
+                        None,
                         cat,
                         d_name,
                         day,
                         time_day,
                         method,
+                        profile_id=profile.pk,
                         name=task_d,
                         schedule_type=Schedule.ONCE,
                         next_run=drug_utc_time
@@ -134,13 +119,12 @@ def schedule_all_morning_reminders():
                     # Б) Проверка пропуска (23:00)
                     schedule(
                         'backend.tasks.send_missed_medication_warning',
-                        profile.telegram_id,
-                        notif.id,
+                        notif_id=notif.id,
                         name=task_c,
                         schedule_type=Schedule.ONCE,
                         next_run=get_utc_run_time(23, 0)
                     )
-                except Exception as e:
-                    print(f"Ошибка времени для уведомления {notif.id}: {e}")
+                except ValueError:
+                    logger.warning('Invalid time for medication reminder %s', notif.id)
 
 

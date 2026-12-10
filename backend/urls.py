@@ -1,5 +1,6 @@
 from django.urls import path,include
 from . import views
+from .subscription_views import SubscriptionPaymentStatusAPIView, YooKassaCheckoutAPIView, YooKassaWebhookAPIView
 urlpatterns=[
  path('api/register/first',views.RegisterFirstAPIView.as_view(),name='register1'),
  path('api/register/second',views.RegisterAPIView.as_view(),name='register'),
@@ -27,6 +28,9 @@ urlpatterns=[
 
 #Asd
  path('api/login',views.LoginAPIView.as_view(),name='login'),
+ path('api/subscription/yookassa/checkout', YooKassaCheckoutAPIView.as_view(), name='yookassa-checkout'),
+ path('api/subscription/yookassa/webhook', YooKassaWebhookAPIView.as_view(), name='yookassa-webhook'),
+ path('api/subscription/payments/<uuid:payment_id>', SubscriptionPaymentStatusAPIView.as_view(), name='subscription-payment'),
  path('api/reset/email',views.RequestPasswordReset.as_view(),name='reset_email'),
  path('api/reset/set_password',views.SetPasswordView.as_view(),name='set_passowrd'),
  path('api/reset/code',views.VerifyResetCode.as_view(),name='reset_code'),
@@ -112,7 +116,7 @@ urlpatterns=[
 
  #client
  path('api/client/consultations/create', views.ClientCreateAndMatchConsultationAPIView.as_view()),
- path('api/client/consultations/<int:consultation_id>/pay', views.ClientPayConsultationMockAPIView.as_view()),
+ path('api/client/consultations/<int:consultation_id>/pay', views.ClientPayConsultationAPIView.as_view()),
  path('api/client/consultations/<int:consultation_id>/chat', views.ClientConsultationChatAPIView.as_view()),
  path('api/client/consultations/<int:consultation_id>/call-action', views.ClientCallActionAPIView.as_view()),
  path('api/client/consultations/<int:consultation_id>/result', views.ClientConsultationResultAPIView.as_view()),

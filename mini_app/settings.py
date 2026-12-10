@@ -165,6 +165,17 @@ REST_FRAMEWORK = {
     'DATE_FORMAT': "%d.%m.%Y",
 }
 
+SWAGGER_SETTINGS = {
+    'SECURITY_DEFINITIONS': {
+        'Token': {
+            'type': 'apiKey',
+            'in': 'header',
+            'name': 'Authorization',
+            'description': 'Введите значение целиком в формате `Token <токен>` из ответа `/api/login`.',
+        },
+    },
+}
+
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.1/ref/settings/#default-auto-field
 
