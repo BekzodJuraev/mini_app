@@ -150,6 +150,7 @@ def match_online_doctor_with_ai(
     busy_doctor_ids = list(
         Consultation.objects.filter(status__in=('active', 'payment_processing')).values_list('doctor_id', flat=True)
     )
+
     excluded = set(busy_doctor_ids)
     if exclude_doctor_ids:
         excluded.update(exclude_doctor_ids)

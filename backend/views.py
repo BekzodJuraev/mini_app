@@ -7903,6 +7903,7 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
             file_obj=file_obj
         )
 
+
         # Экран "Врач не найден" (по ТЗ со скрина 3)
         if not matched_doctor:
             return Response({

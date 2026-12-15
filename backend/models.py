@@ -1227,8 +1227,8 @@ class DoctorProfile(models.Model):
     telegram_id = models.CharField(
         max_length=100,
         unique=True,
-        verbose_name="Telegram ID или @username",
-        help_text="Введите числовой Telegram ID (например, 123456789) или @username"
+        verbose_name="Telegram ID или МАХ ID",
+        help_text="Введите числовой Telegram ID (например, 123456789) или МАХ ID"
     )
     full_name = models.CharField(max_length=255, verbose_name="ФИО врача")
     photo = models.ImageField(
