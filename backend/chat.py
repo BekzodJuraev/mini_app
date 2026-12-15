@@ -659,7 +659,7 @@ def get_user_and_pet_context(profile):
 
     # === 5. ДАННЫЕ О ЖЕНСКОМ ЗДОРОВЬЕ И ЦИКЛЕ ===
     women_health_data = {}
-    if getattr(profile, "gender", "").lower() in ["female", "ж", "женский"]:
+    if (profile.gender or "").lower() in ["female", "ж", "женский"]:
         cycle_periods = list(
             profile.periods.all().order_by("-start_date")[:3]
         )

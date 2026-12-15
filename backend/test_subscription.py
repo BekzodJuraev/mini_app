@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -7,6 +7,7 @@ import requests
 from django.contrib.auth.models import User
 from django.test import TestCase
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
@@ -33,6 +34,12 @@ class SubscriptionPaymentTests(TestCase):
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION=f'Token {token.key}')
         self.provider_id = uuid4()
+        # Existing subscribers should get the paid flow even after a full refund.
+        self.previous = SubscriptionPayment.objects.create(
+            profile=self.profile, shop_id='12345', test_mode=True, amount=Decimal('149.00'),
+            status='refunded', paid_at=timezone.now() - timedelta(days=120),
+        )
+        self.orders = SubscriptionPayment.objects.exclude(pk=self.previous.pk)
 
     @staticmethod
     def reply(payload):
@@ -55,7 +62,7 @@ class SubscriptionPaymentTests(TestCase):
         ))
         response = self.client.post(CHECKOUT_URL, {'amount': '0.01'}, format='json')
         self.assertEqual(response.status_code, 201)
-        order = SubscriptionPayment.objects.get()
+        order = self.orders.get()
         self.assertEqual(response.data['id'], str(order.pk))
         return order
 
@@ -68,6 +75,85 @@ class SubscriptionPaymentTests(TestCase):
         response = self.client.get('/api/profile/update')
         self.assertEqual(response.status_code, 200)
         return response.data
+
+    def test_first_confirmation_is_free_for_three_calendar_months_once(self, api):
+        self.previous.delete()
+        start = timezone.make_aware(datetime(2028, 1, 31, 23, 30))
+        expected = timezone.make_aware(datetime(2028, 4, 30, 23, 30))
+        with patch('django.utils.timezone.now', return_value=start):
+            before = self.client.get('/api/profile/main').data
+            self.assertTrue(before['trial_available'])
+            self.assertIsNone(before['subscription_until'])
+            response = self.client.post(CHECKOUT_URL, {'trial_only': True}, format='json')
+            self.assertEqual(response.status_code, 201)
+            self.assertTrue(response.data['is_trial'])
+            self.assertTrue(response.data['has_subscription'])
+            self.assertEqual(response.data['amount'], '0.00')
+            self.assertEqual(response.data['confirmation_url'], '')
+            self.assertEqual(response.data['status'], 'succeeded')
+            repeat = self.client.post(CHECKOUT_URL, {'trial_only': True}, format='json')
+            self.assertEqual(repeat.status_code, 200)
+            self.assertEqual(response.data, repeat.data)
+            for path in ('/api/profile/main', '/api/profile/update'):
+                data = self.client.get(path).data
+                self.assertFalse(data['trial_available'])
+                self.assertTrue(data['has_subscription'])
+                self.assertEqual(data['subscription_until'], response.data['subscription_until'])
+                self.assertEqual(parse_datetime(data['subscription_until']), expected)
+        self.assertEqual(self.orders.count(), 1)
+        api.assert_not_called()
+
+    def test_trial_only_cannot_charge_an_existing_customer(self, api):
+        self.assertEqual(self.client.post(CHECKOUT_URL, {'trial_only': True}, format='json').status_code, 409)
+        api.assert_not_called()
+
+    def test_trial_uses_profile_calendar_and_does_not_require_a_configured_shop(self, api):
+        self.previous.delete()
+        Profile.objects.filter(pk=self.profile.pk).update(timezone='Europe/Berlin')
+        # March 1 in Tashkent, still February 28 in Berlin. The trial crosses a DST change.
+        start = timezone.make_aware(datetime(2027, 3, 1, 0, 30))
+        with patch('config.YOOKASSA_SECRET_KEY', ''), patch('django.utils.timezone.now', return_value=start):
+            response = self.client.post(CHECKOUT_URL, {'trial_only': True}, format='json')
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.data['period_days'], 89)
+            self.assertEqual(parse_datetime(response.data['subscription_until']), start + timedelta(days=89, hours=-1))
+        api.assert_not_called()
+
+    def test_extension_adds_to_active_trial_and_cancel_or_error_keeps_date(self, api):
+        self.previous.delete()
+        trial = self.client.post(CHECKOUT_URL)
+        self.assertEqual(trial.status_code, 201)
+        api.assert_not_called()
+        until = parse_datetime(trial.data['subscription_until'])
+        self.orders = self.orders.filter(trial_until__isnull=True)
+        order = self.create_order(api)
+        url = f'/api/subscription/payments/{order.pk}'
+        api.side_effect = requests.Timeout
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            self.assertEqual(self.client.get(url).status_code, 502)
+        self.assertEqual(parse_datetime(self.profile_status()['subscription_until']), until)
+        api.side_effect = None
+        api.return_value = self.reply(self.provider_payment(order.pk, state='canceled'))
+        self.assertEqual(parse_datetime(self.client.get(url).data['subscription_until']), until)
+        self.provider_id = uuid4()
+        self.orders = self.orders.exclude(pk=order.pk)
+        order = self.create_order(api)
+        api.side_effect = None
+        api.return_value = self.reply(self.provider_payment(order.pk, state='succeeded'))
+        renewed = self.client.get(f'/api/subscription/payments/{order.pk}')
+        self.assertEqual(parse_datetime(renewed.data['subscription_until']), until + timedelta(days=30))
+        self.assertEqual(renewed.data['subscription_until'], self.profile_status()['subscription_until'])
+
+    def test_expired_subscription_restarts_at_payment_time(self, api):
+        self.previous.status = 'succeeded'
+        self.previous.save(update_fields=['status'])
+        self.assertFalse(self.profile_status()['has_subscription'])
+        order = self.create_order(api)
+        paid = timezone.now() - timedelta(minutes=10)
+        api.side_effect = None
+        api.return_value = self.reply(self.provider_payment(order.pk, state='succeeded', captured_at=paid.isoformat()))
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(parse_datetime(self.profile_status()['subscription_until']), paid + timedelta(days=30))
 
     def test_checkout_uses_server_price_and_reuses_pending_payment(self, api):
         order = self.create_order(api)
@@ -86,7 +172,7 @@ class SubscriptionPaymentTests(TestCase):
         self.assertEqual(response.data['confirmation_url'], 'https://yoomoney.ru/checkout/example')
         self.assertEqual(api.call_args.args, ('GET', f'https://api.yookassa.ru/v3/payments/{self.provider_id}'))
         self.assertFalse(self.profile_status()['has_subscription'])
-        self.assertEqual(SubscriptionPayment.objects.count(), 1)
+        self.assertEqual(self.orders.count(), 1)
 
     def test_webhook_checks_provider_status_and_only_activates_one_period(self, api):
         order = self.create_order(api)
@@ -134,19 +220,19 @@ class SubscriptionPaymentTests(TestCase):
         with self.assertLogs('backend.subscription_views', level='WARNING'):
             response = self.client.post(CHECKOUT_URL)
         self.assertEqual(response.status_code, 502)
-        order = SubscriptionPayment.objects.get()
+        order = self.orders.get()
         key = api.call_args.kwargs['headers']['Idempotence-Key']
         api.side_effect = None
         api.return_value = self.reply(self.provider_payment(order.pk))
         self.assertEqual(self.client.post(CHECKOUT_URL).status_code, 200)
         self.assertEqual(api.call_args.kwargs['headers']['Idempotence-Key'], key)
-        self.assertEqual(SubscriptionPayment.objects.count(), 1)
+        self.assertEqual(self.orders.count(), 1)
 
     def test_webhook_can_recover_payment_created_before_local_timeout(self, api):
         api.side_effect = requests.Timeout
         with self.assertLogs('backend.subscription_views', level='WARNING'):
             self.assertEqual(self.client.post(CHECKOUT_URL).status_code, 502)
-        order = SubscriptionPayment.objects.get()
+        order = self.orders.get()
         self.assertIsNone(order.provider_payment_id)
         api.side_effect = None
         api.return_value = self.reply(self.provider_payment(order.pk, state='succeeded'))
@@ -159,7 +245,7 @@ class SubscriptionPaymentTests(TestCase):
         api.side_effect = requests.Timeout
         with self.assertLogs('backend.subscription_views', level='WARNING'):
             self.assertEqual(self.client.post(CHECKOUT_URL).status_code, 502)
-        expired_order = SubscriptionPayment.objects.get()
+        expired_order = self.orders.get()
         SubscriptionPayment.objects.filter(pk=expired_order.pk).update(created_at=timezone.now() - timedelta(days=1))
 
         api.side_effect = lambda _method, _url, **kwargs: self.reply(self.provider_payment(
@@ -222,7 +308,7 @@ class SubscriptionPaymentTests(TestCase):
         response = self.client.post(CHECKOUT_URL, {}, format='json')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['id'], payment_id)
-        self.assertEqual(SubscriptionPayment.objects.count(), 1)
+        self.assertEqual(self.orders.count(), 1)
 
     def test_sandbox_payment_does_not_unlock_live_subscription(self, api):
         order = self.create_order(api)

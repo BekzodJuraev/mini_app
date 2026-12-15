@@ -1,7 +1,7 @@
 from rest_framework.permissions import IsAuthenticated
 from django.db.models import ExpressionWrapper, F, DurationField, DateField
 from datetime import date, datetime, time as day_time, timedelta
-from django.db import IntegrityError, transaction
+from django.db import transaction
 from rest_framework.parsers import MultiPartParser, FormParser
 from collections import defaultdict
 from django.contrib.auth import authenticate,login,logout
@@ -36,7 +36,7 @@ from .livekit_call import generate_livekit_token
 from django import db
 from django.core.mail import send_mail
 from django.core.cache import cache
-from .report import collect_all_user_health_data,get_or_update_scales_summary_report
+from .report import collect_all_user_health_data, get_or_update_scales_summary_report, summary_with_chat
 from .max_bot import verified_max_id
 from .consultation_payments import (
     ConsultationPaymentConflict, checkout_consultation, doctor_can_take_consultation, refresh_consultation_payment,
@@ -182,6 +182,7 @@ from .generate_avatar import (
 from .baby_calendar import generate_child_calendar_events
 from .generate_system import generate_system_avatars
 from .chat import get_user_and_pet_context
+from .health_events import save_chat
 
 class LeavePetFamilyView(APIView):
     permission_classes = [IsAuthenticated]
@@ -625,14 +626,10 @@ def update_system(f):
                 update_health = chat_update(previous_state, user_message)
 
                 # 3. Фиксируем предыдущее и новое состояние в БД
-                profile.previous_health_system = previous_state
-                profile.health_system = update_health
-
-                # Вычисляем новый аватар с учетом РЕАЛЬНОГО предыдущего состояния
-
-
-                # Сохраняем поля в модель
-                profile.save(update_fields=['health_system', 'previous_health_system'])
+                # Do not overwrite a more recent chat event while the model was responding.
+                Profile.objects.filter(pk=profile.pk, health_system=profile.health_system).update(
+                    health_system=update_health, previous_health_system=previous_state,
+                )
 
             Thread(target=update).start()
 
@@ -848,7 +845,9 @@ class RegisterAPIView(APIView):
     serializer_class = RegistrationSerializer
 
     @swagger_auto_schema(
-        responses={status.HTTP_200_OK: RegistrationSerializer()}
+        request_body=RegistrationSerializer,
+        operation_description='Заполните профиль. Можно передать init_data из MAX, если его пропустили на первом шаге.',
+        responses={201: 'Профиль заполнен.'},
     )
     def post(self,request,*args,**kwargs):
         serializer = self.serializer_class(data=request.data)
@@ -872,7 +871,9 @@ class RegisterFirstAPIView(APIView):
     serializer_class = RegistrationFirstSer
 
     @swagger_auto_schema(
-        responses={status.HTTP_200_OK: RegistrationFirstSer()}
+        request_body=RegistrationFirstSer,
+        operation_description='Передайте логин, почту и пароль. В MAX добавьте init_data из window.WebApp.initData.',
+        responses={201: 'Аккаунт создан. Для второго шага используйте token из ответа.'},
     )
     def post(self,request,*args,**kwargs):
         serializer = self.serializer_class(data=request.data)
@@ -1017,6 +1018,7 @@ class LoginAPIView(APIView):
             'Передайте логин и пароль. Для входа из Telegram можно добавить `telegram_id`, чтобы обновить '
             'адрес доставки. Для привязки MAX передайте исходную строку `window.WebApp.initData` '
             'в поле `init_data`. Бэкенд проверит подпись, сохранит MAX ID и выдаст обычный токен аккаунта. '
+            'Один пользователь MAX может входить в несколько аккаунтов MedAvatar по их логину и паролю. '
             'При входе без этих полей адреса доставки сохраняются.\n\n'
             'Фронт сохраняет `token` и передаёт его в `Authorization: Token <токен>` в следующих запросах.'
         ),
@@ -1025,7 +1027,6 @@ class LoginAPIView(APIView):
             200: openapi.Response('Вход выполнен.', examples={'application/json': {'message': 'Login successful', 'token': '...'}}),
             400: 'Некорректное тело запроса.',
             401: 'Неверный логин, пароль или подписанные данные MAX (`invalid_max_init_data`).',
-            409: '`max_link_conflict` — MAX ID уже привязан к другому аккаунту или у аккаунта есть другой MAX ID.',
             503: '`max_unavailable` — для привязки MAX на сервере требуется `MAX_BOT`.',
         },
     )
@@ -1050,19 +1051,9 @@ class LoginAPIView(APIView):
 
         with transaction.atomic():
             if max_id is not None:
-                try:
-                    with transaction.atomic():
-                        User.objects.select_for_update().get(pk=user.pk)
-                        profiles = Profile.objects.filter(username=user)
-                        profile = profiles.first()
-                        if profile is None:
-                            Profile.objects.bulk_create([Profile(username=user, max_id=max_id)])
-                        elif profile.max_id is None:
-                            profiles.update(max_id=max_id)
-                        elif profile.max_id != max_id:
-                            return Response({'code': 'max_link_conflict'}, status=status.HTTP_409_CONFLICT)
-                except IntegrityError:
-                    return Response({'code': 'max_link_conflict'}, status=status.HTTP_409_CONFLICT)
+                User.objects.select_for_update().get(pk=user.pk)
+                if not Profile.objects.filter(username=user).update(max_id=max_id):
+                    Profile.objects.bulk_create([Profile(username=user, max_id=max_id)])
             if data.get('telegram_id'):
                 Profile.objects.filter(username=user).update(telegram_id=data['telegram_id'])
             token, _ = Token.objects.get_or_create(user=user)
@@ -1169,7 +1160,9 @@ class ProfileAPIView(APIView):
         operation_summary='Получить основной профиль и статус подписки',
         operation_description=(
             'Поля `has_subscription` и `subscription_until` показывают состояние подписки текущего аккаунта. '
-            '`subscription_until` — дата и время окончания в формате `ДД.ММ.ГГГГ ЧЧ:ММ` или `null`. '
+            '`subscription_until` — время окончания в ISO 8601 с часовым поясом или `null`. '
+            'При `trial_available=true` покажите «Первые 3 месяца бесплатно». Для продления под датой '
+            'покажите «Продлить подписку» и откройте тот же экран оформления. '
             'После подтверждения оплаты через webhook или `GET /api/subscription/payments/{payment_id}` '
             'запросите профиль заново, чтобы обновить экран.'
         ),
@@ -1181,8 +1174,8 @@ class ProfileAPIView(APIView):
             today = date.today()
             return today.year - birth_date.year - ((today.month, today.day) < (birth_date.month, birth_date.day))
 
-        profile = Profile.objects.filter(username=request.user).first()
-        age = calculate_age(profile.date_birth)
+        profile = get_object_or_404(Profile, username=request.user)
+        age = calculate_age(profile.date_birth) if profile.date_birth else None
         profile.age = age
         serializer = self.serializer_class(profile)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -1288,17 +1281,21 @@ class ChatAPIViewQuestion(APIView):
 def update_system_chat(f):
     def wrapper(self, request, *args, **kwargs):
         response = f(self, request, *args, **kwargs)
-        user_message = getattr(request, 'health_update_message', None)
-        if user_message and response.status_code == status.HTTP_200_OK:
+        chat = getattr(request, 'pending_health_chat', None)
+        if chat and response.status_code == status.HTTP_200_OK:
             profile_id = request.user.profile.pk
 
             def update():
                 try:
                     profile = Profile.objects.get(pk=profile_id)
+                    if profile.chat.filter(pk__gt=chat.pk).exclude(health_events={}).exists():
+                        return
                     previous_state = copy.deepcopy(profile.health_system or {})
-                    profile.health_system = chat_update(previous_state, user_message)
-                    profile.previous_health_system = previous_state
-                    profile.save(update_fields=['health_system', 'previous_health_system'])
+                    updated = chat_update(previous_state, chat.question)
+                    if updated != previous_state:
+                        Profile.objects.filter(pk=profile_id, health_system=profile.health_system).update(
+                            health_system=updated, previous_health_system=previous_state,
+                        )
                 except Exception as error:
                     logging.getLogger(__name__).warning(
                         'Could not update health scales for profile %s (%s)', profile_id, type(error).__name__,
@@ -1339,10 +1336,6 @@ class ChatAPIView(APIView):
             history = get_chat_history(profile)
             sections = detect_context(message)
 
-            request.health_update_message = message if 'health_update' in sections else None
-
-
-
             if "manage_nutrition_diary" in sections:
                 # 1. Запускаем специализированный обработчик с NUTRITION_TOOLS
                 response_data = nutrition_chat_system(
@@ -1352,45 +1345,18 @@ class ChatAPIView(APIView):
                 )
 
 
-                Chat.objects.create(
-                    profile=profile,
-                    question=message,
-                    answer=response_data
-                )
-
-                return Response(
-                    {"message": response_data},
-                    status=status.HTTP_200_OK
-                )
-
-            # ==============================================================
-            # ВЕТКА: Стандартный медицинский ИИ-консультант
-            # ==============================================================
             else:
                 context_data = build_context(profile, sections)
-                #print(context_data)
-
-
-
                 response_data = chat_system(
                     message=message,
                     context_data=context_data,
                     history=history
                 )
 
-                Chat.objects.create(
-                    profile=profile,
-                    question=message,
-                    answer=response_data
-                )
-
-                return Response(
-                    {"message": response_data},
-                    status=status.HTTP_200_OK
-                )
-
-
-
+            chat, needs_analysis = save_chat(profile, message, response_data, sections)
+            if needs_analysis:
+                request.pending_health_chat = chat
+            return Response({"message": response_data}, status=status.HTTP_200_OK)
         return Response(
             {"message": "Invalid form data"},
             status=status.HTTP_400_BAD_REQUEST
@@ -6985,10 +6951,12 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     """Build the four-section report in Russian, English or Uzbek."""
     lang = normalize_pdf_language(lang)
     report_at = now()
-    collected_data = collect_all_user_health_data(profile)
+    collected_data = collect_all_user_health_data(profile, report_at=report_at)
     p_table = collected_data['personal_table']
     analyses = collected_data['analyses']
     report_scales_obj = get_or_update_scales_summary_report(profile, collected_data=collected_data)
+    events = collected_data['chat_events']
+    brief, dynamics = summary_with_chat(report_scales_obj, events)
     stats = calculate_monthly_nutrition_stats(profile, report_at)
     nutrition_report = update_nutrition_ai_report_for_profile(profile, stats) if stats else None
     diet_text = nutrition_report.diet_report if nutrition_report else None
@@ -7000,7 +6968,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
             'gender', 'age', 'height_weight', 'bmi', 'smoking', 'chronic_diseases', 'drugs', 'place_of_residence',
         )),
         *(item[key] for item in analyses for key in ('title', 'result')),
-        report_scales_obj.brief_summary, report_scales_obj.dynamics_analysis,
+        brief, dynamics, *(row['сообщение'] for row in events),
         report_scales_obj.norms_comparison, report_scales_obj.personal_recommendations,
         diet_text, rec_text,
     ])
@@ -7036,7 +7004,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     section_style = ParagraphStyle(
         'NutrSection', parent=styles['Heading2'], fontName=FONT_NAME_BOLD,
         fontSize=10, leading=14, textColor=colors.HexColor('#1E3A8A'),
-        spaceBefore=12, spaceAfter=6, keepWithNext=True,
+        spaceBefore=8, spaceAfter=4, keepWithNext=True,
     )
     cell_style = ParagraphStyle(
         'NutrCell', parent=styles['Normal'], fontName=FONT_NAME,
@@ -7050,7 +7018,7 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     )
     body_text_style = ParagraphStyle(
         'NutrBodyText', parent=styles['Normal'], fontName=FONT_NAME,
-        fontSize=8.5, leading=12.5, textColor=colors.HexColor('#1E293B'), spaceAfter=8,
+        fontSize=8.5, leading=11.5, textColor=colors.HexColor('#1E293B'), spaceAfter=4,
     )
     empty_style = ParagraphStyle(
         'NutrEmpty', parent=styles['Normal'], fontName=FONT_NAME_BOLD,
@@ -7128,10 +7096,16 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
     elements.append(paragraph(subtitle_text, subtitle_style))
 
     elements.append(paragraph(t("Краткий отчет по здоровью"), section_style))
-    elements.append(paragraph(t(report_scales_obj.brief_summary or "Данные не указаны"), body_text_style))
+    elements.append(paragraph(t(brief or "Данные не указаны"), body_text_style))
 
     elements.append(paragraph(t("Анализ динамики здоровья"), section_style))
-    elements.append(paragraph(t(report_scales_obj.dynamics_analysis or "Данные не указаны"), body_text_style))
+    if dynamics or not events:
+        elements.append(paragraph(t(dynamics or "Данные не указаны"), body_text_style))
+    if events:
+        elements.append(paragraph(t('По сообщениям пользователя за последние 30 дней'), section_style))
+        for event in events:
+            text = event['сообщение']
+            elements.append(paragraph(f"{event['дата']} — «{t(text, fallback=text)}»", body_text_style))
 
     elements.append(paragraph(t("Сравнение с нормами по возрасту и полу"), section_style))
     elements.append(paragraph(t(report_scales_obj.norms_comparison or "Данные не указаны"), body_text_style))
@@ -7154,15 +7128,24 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         daily_calories = stats['daily_calories']
         elements.append(paragraph(t("График выполнения нормы питания"), section_style))
         elements.append(build_medication_chart(dates, percentages, allow_over_100=True, recorded_dates=daily_calories))
-        entries_without_goal = [
-            f"{day:%d.%m} — {t('{value} ккал', value=f'{daily_calories[day]:g}')}"
-            for day, percentage in zip(dates, percentages) if percentage is None and day in daily_calories
-        ]
-        if entries_without_goal:
-            legend = t('Оранжевые отметки — записи без сохранённой цели на эту дату')
-            elements.append(paragraph(f"{legend}. {' · '.join(entries_without_goal)}", body_text_style))
-        elements.append(Spacer(1, 10))
-
+        entries = []
+        missing_goal = False
+        for day, percentage in zip(dates, percentages):
+            if day not in daily_calories:
+                continue
+            kcal = f"{daily_calories[day]:g}"
+            if lang != 'en':
+                kcal = kcal.replace('.', ',')
+            entry = f"{day:%d.%m} — {t('{value} ккал', value=kcal)}"
+            if percentage is None:
+                missing_goal = True
+            else:
+                pct = f'{percentage:.1f}'.removesuffix('.0')
+                entry += f" ({pct if lang == 'en' else pct.replace('.', ',')}%)"
+            entries.append(entry)
+        elements.append(paragraph(' · '.join(entries), body_text_style))
+        if missing_goal:
+            elements.append(paragraph(t('Оранжевые отметки — записи без сохранённой цели на эту дату'), body_text_style))
         elements.append(paragraph(t("Статистика"), section_style))
         avg = stats["averages"]
         meal_value = str(avg['meals_per_day'])
@@ -7198,8 +7181,6 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
             ('LEFTPADDING', (0, 0), (-1, -1), 8), ('RIGHTPADDING', (0, 0), (-1, -1), 8),
         ]))
         elements.append(stats_table)
-        elements.append(Spacer(1, 10))
-
         diet_fallback = t(
             'За выбранный период средняя калорийность рациона составила {value} ккал в день.',
             value=avg['calories'],
@@ -7884,7 +7865,8 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
         operation_description=(
             "Принимает описание проблемы (`complaint`) и необязательный файл (`file_attachment`). "
             "ИИ анализирует жалобу, профиль клиента и подбирает подходящего врача среди врачей со статусом Online.\n\n"
-            "- Если врач найден: возвращает `doctor_found: true`, `consultation_id`, цену и текст для экрана оплаты.\n"
+            "- Если врач найден, сохраните `consultation_id` и откройте экран оплаты (next_action=pay). "
+            "При нажатии «Оплатить» вызовите POST /api/client/consultations/{consultation_id}/pay.\n"
             "- Если подходящего врача онлайн нет: возвращает `doctor_found: false` и текст для экрана 'Врач не найден'."
         ),
         manual_parameters=[
@@ -7956,6 +7938,8 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
             "doctor_found": True,
             "consultation_id": consultation.id,
             "status": consultation.status,
+            "is_paid": False,
+            "next_action": "pay",
             "duration_minutes": consultation.duration_minutes,
             "duration_display": f"{consultation.duration_minutes} мин",
             "price": consultation.price_for_client,
@@ -8033,13 +8017,40 @@ class DoctorOwnReviewsAPIView(APIView):
             "reviews": DoctorReviewItemSerializer(reviews_qs, many=True).data,
         }, status=status.HTTP_200_OK)
 # ==============================================================================
-# 2. ЭКРАН 4: ОПЛАТА КОНСУЛЬТАЦИИ (ТЕСТОВЫЙ РЕЖИМ -> ОТКРЫТИЕ ЧАТА)
+# 2. ЭКРАН 4: ОПЛАТА КОНСУЛЬТАЦИИ
 # ==============================================================================
 
 CONSULTATION_ID_SWAGGER_PARAM = openapi.Parameter(
     'consultation_id', openapi.IN_PATH, type=openapi.TYPE_INTEGER, required=True,
     description='ID консультации из ответа `POST /api/client/consultations/create`.',
 )
+
+
+def consultation_payment_data(consultation, payment):
+    state = payment.status if payment else None
+    link = payment.confirmation_url if state == 'pending' else ''
+    if consultation.is_paid and consultation.status == 'active':
+        action, message = 'open_chat', 'Оплата прошла успешно. Чат со специалистом открыт.'
+    elif consultation.status in ('completed', 'cancelled') or state == 'refunded':
+        action, message = 'new_consultation', 'Консультация закрыта. Можно создать новую заявку.'
+    elif consultation.status == 'payment_processing' or (state == 'pending' and not link):
+        action, message = 'check_payment', 'Проверяем оплату.'
+    elif link:
+        action, message = 'open_payment', 'Откройте ЮKassa для оплаты консультации.'
+    else:
+        action = 'pay'
+        message = 'Оплата отменена. Можно повторить.' if state == 'canceled' else 'Ожидается оплата.'
+    return {
+        'message': message, 'next_action': action, 'is_chat_active': action == 'open_chat',
+        'consultation_id': consultation.pk, 'status': consultation.status, 'is_paid': consultation.is_paid,
+        'doctor': {'id': consultation.doctor_id, 'full_name': consultation.doctor.full_name,
+                   'specialization': consultation.doctor.specialization},
+        'room_name': consultation.room_name if action == 'open_chat' else None,
+        'payment_id': str(payment.pk) if payment else None, 'payment_status': state,
+        'confirmation_url': link if action == 'open_payment' else '',
+        'price': int(payment.amount) if payment else consultation.price_for_client,
+        'test_mode': payment.test_mode if payment else None,
+    }
 
 
 class ClientPayConsultationAPIView(APIView):
@@ -8051,18 +8062,7 @@ class ClientPayConsultationAPIView(APIView):
         return get_object_or_404(Consultation.objects.select_related('doctor'), pk=consultation_id, client__username=request.user)
 
     def _response(self, consultation, payment=None, *, created=False):
-        return Response({
-            'message': 'Оплата прошла успешно. Чат со специалистом открыт.' if consultation.is_paid else 'Ожидается оплата.',
-            'consultation_id': consultation.pk,
-            'status': consultation.status,
-            'is_paid': consultation.is_paid,
-            'room_name': consultation.room_name if consultation.is_paid else None,
-            'payment_id': str(payment.pk) if payment else None,
-            'payment_status': payment.status if payment else None,
-            'confirmation_url': payment.confirmation_url if payment else '',
-            'price': int(payment.amount) if payment else consultation.price_for_client,
-            'test_mode': payment.test_mode if payment else None,
-        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+        return Response(consultation_payment_data(consultation, payment), status=201 if created else 200)
 
     def _replace_doctor(self, request, consultation):
         replacement = match_online_doctor_with_ai(
@@ -8087,11 +8087,13 @@ class ClientPayConsultationAPIView(APIView):
                 current.save(update_fields=['status'])
                 return Response({
                     'doctor_found': False, 'doctor_replaced': False,
+                    'next_action': 'new_consultation',
                     'title': 'Подходящий врач сейчас не найден',
                     'message': 'Выбранный врач недоступен, а других подходящих специалистов онлайн сейчас нет.',
                 }, status=status.HTTP_409_CONFLICT)
         return Response({
             'doctor_found': True, 'doctor_replaced': True,
+            'next_action': 'pay', 'is_paid': False,
             'title': 'Выбранный врач недоступен',
             'message': 'Мы подобрали для вас другого свободного специалиста. Подтвердите оплату.',
             'consultation_id': current.pk, 'status': current.status, 'price': current.price_for_client,
@@ -8110,8 +8112,9 @@ class ClientPayConsultationAPIView(APIView):
         operation_summary='Создать счёт ЮKassa за консультацию',
         operation_description=(
             'После подбора врача отправьте POST с пустым телом и токеном клиента. '
-            'Сервер берёт стоимость из консультации. Если в ответе заполнено `confirmation_url`, '
-            'откройте эту ссылку.\n\n'
+            'HTTP 201 означает создание счёта. При next_action=open_payment откройте confirmation_url, '
+            'при check_payment проверьте счёт через GET. Только open_chat при is_paid=true и status=active '
+            'разрешает перейти в чат.\n\n'
             'После оплаты ЮKassa вернёт пользователя на страницу фронта с `consultation_id` и `payment_id`. '
             'Для проверки используйте `GET /api/client/consultations/{consultation_id}/pay`. '
             'В тестовом и боевом режимах подходит токен аккаунта, полученный при входе через браузер, Telegram или MAX.'
@@ -8165,8 +8168,8 @@ class ClientPayConsultationAPIView(APIView):
             'бэкенд подтвердит списание и откроет чат. Если врач стал недоступен, бэкенд отменит резерв.\n\n'
             '- При `is_paid: true` и `status: active` откройте чат через '
             '`GET /api/client/consultations/{consultation_id}/chat`.\n'
-            '- При `payment_status: pending` или `creating` повторите запрос через несколько секунд.\n'
-            '- При `payment_status: canceled` или `refunded` покажите итог платежа.\n\n'
+            '- При open_payment предложите вернуться по confirmation_url, при check_payment повторите GET.\n'
+            '- При pay предложите повторить POST, при new_consultation сбросьте сохранённый ID заявки.\n\n'
             'Сверка работает и без вебхука.'
         ),
         manual_parameters=[CONSULTATION_ID_SWAGGER_PARAM],
@@ -8212,7 +8215,9 @@ class ClientConsultationChatAPIView(APIView):
                 description="Если передать ID последнего полученного сообщения, вернет только новые сообщения после него"
             )
         ],
-        responses={status.HTTP_200_OK: "Данные чата для клиента"}
+        responses={200: "Данные чата для клиента",
+                   409: openapi.Response("Чат закрыт. Обработайте next_action как в GET /pay.",
+                                         ClientConsultationPaymentResponseSerializer)}
     )
     def get(self, request, consultation_id):
         profile = request.user.profile
@@ -8221,10 +8226,12 @@ class ClientConsultationChatAPIView(APIView):
             id=consultation_id,
             client=profile
         )
-        if consultation.status in ('waiting_payment', 'payment_processing') or (
+        if consultation.status in ('waiting_payment', 'payment_processing', 'cancelled') or (
             consultation.status == 'active' and not consultation.is_paid
         ):
-            return Response({'code': 'payment_required'}, status=status.HTTP_409_CONFLICT)
+            data = consultation_payment_data(consultation, consultation.payments.order_by('-created_at').first())
+            data['code'] = 'consultation_unavailable' if consultation.status == 'cancelled' else 'payment_required'
+            return Response(data, status=status.HTTP_409_CONFLICT)
 
         # Помечаем сообщения от врача и системы как прочитанные клиентом
         consultation.messages.filter(sender_role__in=['doctor', 'system'], is_read=False).update(is_read=True)
@@ -8291,7 +8298,7 @@ class ClientConsultationChatAPIView(APIView):
         profile = request.user.profile
         consultation = get_object_or_404(Consultation, id=consultation_id, client=profile)
 
-        if consultation.status != 'active':
+        if consultation.status != 'active' or not consultation.is_paid:
             return Response(
                 {"error": "Консультация завершена или еще не оплачена. Отправка сообщений недоступна."},
                 status=status.HTTP_400_BAD_REQUEST

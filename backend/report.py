@@ -2,8 +2,8 @@ import hashlib
 import json
 import logging
 import re
-import openai
 from datetime import date
+from django.utils import timezone
 
 from .models import (
     Drugs,
@@ -13,6 +13,7 @@ from .models import (
     GeneralHealthReportProfile,
 )
 from .prompt import generate_scales_summary_ai
+from .health_events import report_chat_events
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +104,7 @@ def format_smoking_from_history(med_history: dict, ik_value) -> str:
     return "Данные не указаны"
 
 
-def collect_all_user_health_data(profile) -> dict:
+def collect_all_user_health_data(profile, *, report_at=None) -> dict:
     """
     Берёт готовые поля напрямую из Profile, Drugs, Rentgen, BloodPressure, Daily_check.
     """
@@ -185,6 +186,7 @@ def collect_all_user_health_data(profile) -> dict:
         if dc.message
     ]
 
+    chat_events = report_chat_events(profile, report_at or timezone.now())
     return {
         "personal_table": {
             "full_name": full_name,
@@ -199,6 +201,7 @@ def collect_all_user_health_data(profile) -> dict:
             "place_of_residence": residence_str,
         },
         "analyses": rentgens,
+        "chat_events": chat_events,
         # Ключи на русском языке для передачи в ИИ, чтобы он не использовал технические имена переменных
         "ai_payload": {
             "анкета_пациента": {
@@ -213,6 +216,7 @@ def collect_all_user_health_data(profile) -> dict:
             "прошлые_шкалы_здоровья": profile.previous_health_system or {},
             "история_артериального_давления": pressures,
             "дневник_самочувствия_и_опросы": daily_checks,
+            "сообщения_о_самочувствии_за_30_дней": chat_events,
             "результаты_анализов": rentgens,
         }
     }
@@ -246,31 +250,76 @@ def get_or_update_scales_summary_report(profile, *, collected_data=None):
     if report_obj and report_obj.data_hash == current_hash and report_obj.brief_summary and not has_tech_words:
         return report_obj
 
-    p_table = collected_data["personal_table"]
-
     try:
-        ai_res = generate_scales_summary_ai(ai_payload)
+        # Bound the model input. All events still participate in the hash and the PDF timeline.
+        ai_res = generate_scales_summary_ai({
+            **ai_payload, 'сообщения_о_самочувствии_за_30_дней': collected_data.get('chat_events', [])[-60:],
+        })
+        if not isinstance(ai_res, dict):
+            raise ValueError('Expected summary fields')
     except Exception:
         logger.exception('Failed to generate the health summary for profile %s', profile.pk)
         ai_res = {}
 
-    report_obj, _ = GeneralHealthReportProfile.objects.update_or_create(
-        profile=profile,
-        defaults={
-            "brief_summary": ai_res.get("brief_summary") or (
-                "Общее состояние оценивается как стабильное. Большинство показателей находится в нормальной зоне."
-            ),
-            "dynamics_analysis": ai_res.get("dynamics_analysis") or (
-                "Показатели основных систем организма остаются стабильными. Новых отрицательных изменений не выявлено."
-            ),
-            "norms_comparison": ai_res.get("norms_comparison") or (
-                f"ИМТ: {p_table['bmi']}. Основные функциональные показатели соответствуют возрастным нормам."
-            ),
-            "personal_recommendations": ai_res.get("personal_recommendations") or (
-                "Рекомендуется поддерживать регулярную физическую активность, соблюдать режим сна и питьевой баланс."
-            ),
-            "data_hash": current_hash,
-        }
-    )
+    fields = ('brief_summary', 'dynamics_analysis', 'norms_comparison', 'personal_recommendations')
+    values = {key: ai_res[key].strip() if isinstance(ai_res.get(key), str) else '' for key in fields}
+    if not all(values.values()):
+        # Never cache an outage as a finding of stable health.
+        return GeneralHealthReportProfile(profile=profile, **values)
+    return GeneralHealthReportProfile.objects.update_or_create(
+        profile=profile, defaults={**values, 'data_hash': current_hash},
+    )[0]
 
-    return report_obj
+
+def _episode_description(topic, message):
+    """Keep a short, symptom-specific overview even if generation is unavailable."""
+    text = message.lower().replace('ё', 'е')
+    if topic == 'Дыхательная система':
+        return 'одышка' if re.search(r'задыха|одышк', text) else 'изменения дыхания'
+    if topic == 'Сердечно-сосудистая система':
+        if re.search(r'дав|сжим', text):
+            return 'давление в груди'
+        return 'дискомфорт в груди'
+    if topic == 'Пищеварительная система':
+        symptoms = []
+        if 'живот' in text and 'бол' in text:
+            symptoms.append('боль в животе')
+        if re.search(r'рвот|меня рвет|вырвало', text) and not re.search(r'нет рвоты|рвоты нет', text):
+            symptoms.append('рвота')
+        return ' и '.join(symptoms) or 'нарушения пищеварения'
+    if topic == 'Опорно-двигательный аппарат':
+        if 'лодыж' in text:
+            if re.search(r'опух|отек', text) and not re.search(r'нет отека|отека нет', text):
+                return 'отёк лодыжки'
+            return 'дискомфорт в лодыжке'
+        return 'жалобы со стороны опорно-двигательного аппарата'
+    return 'изменения самочувствия'
+
+
+def summary_with_chat(report, events):
+    """Always include the patient's account, including when generated prose omits an episode."""
+    brief, dynamics = report.brief_summary or '', report.dynamics_analysis or ''
+    if not events:
+        return brief, dynamics
+    topics = {}
+    improved = False
+    for row in events:
+        for topic, kind in row['изменения'].items():
+            if kind in ('improved', 'resolved'):
+                improved = True
+            else:
+                topics[_episode_description(topic, row['сообщение'])] = None
+    heading = 'За последние 30 дней в чате упоминались ' + ', '.join(topics) + '.' if topics else ''
+    if improved:
+        heading += ' Пользователь также сообщил об улучшении.' if topics else 'Пользователь сообщил об улучшении самочувствия.'
+    contradiction = re.compile(
+        r'стабильн|без (?:значим\w* )?изменений|не изменил|изменени[йя].{0,45}(?:нет|не )|'
+        r'не (?:выявлено|отмечено|было).{0,30}изменений|жалоб.{0,20}(?:нет|не было)', re.I,
+    )
+    if contradiction.search(brief):
+        brief = ''
+    if brief and topics and all(topic in brief.lower() for topic in topics):
+        heading = ''
+    if contradiction.search(dynamics):
+        dynamics = ''
+    return ' '.join(filter(None, (heading, brief))), dynamics

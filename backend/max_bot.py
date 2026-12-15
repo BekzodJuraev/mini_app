@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+from pathlib import Path
 from time import sleep
 from urllib.parse import parse_qsl, urlsplit
 
@@ -13,6 +14,8 @@ import config
 MAX_API_URL = 'https://platform-api2.max.ru'
 MAX_API_TIMEOUT = (5, 15)
 MAX_INIT_DATA_LIFETIME_SECONDS = 3600
+# MAX uses Russian Trusted Root CA. Scope this trust anchor to the MAX Bot API.
+MAX_CA = str(Path(__file__).with_name('certs') / 'russian_trusted_root_ca.pem')
 
 
 def verified_max_id(init_data, bot_token):
@@ -41,6 +44,7 @@ def _post(path, **kwargs):
     return requests.post(
         MAX_API_URL + path,
         headers={'Authorization': config.MAX_BOT},
+        verify=MAX_CA,
         timeout=MAX_API_TIMEOUT,
         allow_redirects=False,
         **kwargs,
@@ -57,10 +61,35 @@ def send_message(max_id, text):
     _check_response(_post('/messages', params={'user_id': max_id}, json={'text': text, 'format': 'markdown'}))
 
 
+def webhook_secret():
+    return hmac.new(config.MAX_BOT.encode(), b'medavatar-max-webhook-v1', 'sha256').hexdigest()
+
+
+def subscribe_webhook(url):
+    response = _post('/subscriptions', json={
+        'url': url, 'update_types': ['bot_started', 'message_created'], 'secret': webhook_secret(),
+    })
+    _check_response(response)
+    if response.json().get('success') is not True:
+        raise ValueError('MAX rejected the webhook subscription.')
+
+
+def send_welcome(max_id):
+    body = {
+        'text': 'Добро пожаловать! Нажмите на кнопку ниже для открытия Web App.',
+        'attachments': [{
+            'type': 'inline_keyboard',
+            'payload': {'buttons': [[{'type': 'open_app', 'text': 'Открыть Web App'}]]},
+        }],
+    }
+    _check_response(_post('/messages', params={'user_id': max_id}, json=body))
+
+
 def send_pdf(max_id, contents, filename, caption):
     upload = _post('/uploads', params={'type': 'file'})
     _check_response(upload)
-    upload_url = upload.json()['url']
+    ticket = upload.json()
+    upload_url = ticket['url']
     target = urlsplit(upload_url)
     if target.scheme != 'https' or not target.hostname or target.username or target.password:
         raise ValueError('Invalid MAX attachment upload URL.')
@@ -71,10 +100,10 @@ def send_pdf(max_id, contents, filename, caption):
         allow_redirects=False,
     )
     _check_response(response)
-    token = response.json()['token']
+    token = ticket.get('token') or response.json()['token']
     body = {'text': caption, 'attachments': [{'type': 'file', 'payload': {'token': token}}]}
 
-    for delay in (0, 0.5, 1, 2):
+    for delay in (0, 0.5, 1, 2, 4, 8):
         if delay:
             sleep(delay)
         response = _post('/messages', params={'user_id': max_id}, json=body)

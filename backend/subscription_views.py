@@ -4,7 +4,7 @@ from uuid import UUID
 import requests
 from django.shortcuts import get_object_or_404
 from drf_yasg import openapi
-from drf_yasg.utils import no_body, swagger_auto_schema
+from drf_yasg.utils import swagger_auto_schema
 from rest_framework import serializers, status
 from rest_framework.parsers import JSONParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -21,13 +21,24 @@ from .yookassa_payments import (
 logger = logging.getLogger(__name__)
 
 
+class SubscriptionCheckoutSerializer(serializers.Serializer):
+    trial_only = serializers.BooleanField(
+        required=False, default=False,
+        help_text='Передайте true при подтверждении бесплатного периода. Повтор запроса вернёт тот же результат.',
+    )
+
+
 class SubscriptionPaymentSerializer(serializers.ModelSerializer):
+    is_trial = serializers.BooleanField(read_only=True)
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
     currency = serializers.ReadOnlyField(default='RUB')
+    subscription_until = serializers.DateTimeField(source='profile.subscription_until', read_only=True, format='iso-8601')
+    has_subscription = serializers.BooleanField(source='profile.has_subscription', read_only=True)
 
     class Meta:
         model = SubscriptionPayment
-        fields = ['id', 'status', 'amount', 'currency', 'period_days', 'confirmation_url', 'test_mode']
+        fields = ['id', 'status', 'amount', 'currency', 'period_days', 'confirmation_url', 'test_mode',
+                  'is_trial', 'has_subscription', 'subscription_until']
 
 
 def payment_error(error):
@@ -43,18 +54,23 @@ class YooKassaCheckoutAPIView(APIView):
 
     @swagger_auto_schema(
         tags=['Подписка MedAvatar+'],
-        operation_summary='Создать платёж за подписку',
+        operation_summary='Оформить или продлить подписку MedAvatar+',
         operation_description=(
-            'Отправьте запрос с пустым телом и токеном текущего аккаунта. Один и тот же аккаунт '
-            'использует общую подписку в браузере, Telegram и MAX. Сумму платежа и срок подписки задаёт сервер.\n\n'
+            'При trial_available=true в профиле покажите «Первые 3 месяца бесплатно». По подтверждению '
+            'отправьте {"trial_only": true}. Первый период активируется без списания, статус succeeded, '
+            'is_trial=true, ссылка пустая. Обновите профиль.\n\n'
+            'Кнопка «Продлить подписку» открывает тот же экран. Для оплаты отправьте пустой POST. '
+            'При первом оформлении пустой POST также активирует бесплатный период. '
+            'Оплаченные дни добавляются к действующему сроку или отсчитываются от оплаты после истечения.\n\n'
             'Сохраните `id` из ответа как `payment_id` и откройте `confirmation_url`, если она заполнена. '
             'ЮKassa вернёт пользователя на настроенную страницу фронта с параметром `payment_id`. '
             'Передайте его в `GET /api/subscription/payments/{payment_id}` для проверки оплаты.'
         ),
-        request_body=no_body,
+        request_body=SubscriptionCheckoutSerializer,
         responses={
             200: openapi.Response('Найден ранее созданный платёж. В ответе его текущий статус.', SubscriptionPaymentSerializer),
-            201: openapi.Response('Создан платёж. Используйте ссылку из `confirmation_url`.', SubscriptionPaymentSerializer),
+            201: openapi.Response('Активирован бесплатный период или создан счёт.', SubscriptionPaymentSerializer),
+            409: 'trial_unavailable — у аккаунта уже есть история платной подписки.',
             401: 'Требуется действующий токен аккаунта.',
             404: 'Профиль аккаунта не найден.',
             502: '`payment_provider_error` — ошибка запроса или проверки ответа ЮKassa.',
@@ -63,10 +79,14 @@ class YooKassaCheckoutAPIView(APIView):
     )
     def post(self, request):
         profile = get_object_or_404(Profile, username=request.user)
+        serializer = SubscriptionCheckoutSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         try:
-            payment, created = checkout(profile)
+            payment, created = checkout(profile, trial_only=serializer.validated_data['trial_only'])
         except (CheckoutUnavailable, PaymentVerificationError, requests.RequestException, ValueError) as error:
             return payment_error(error)
+        if payment is None:
+            return Response({'code': 'trial_unavailable'}, status=status.HTTP_409_CONFLICT)
         return Response(SubscriptionPaymentSerializer(payment).data, status=201 if created else 200)
 
 
@@ -172,7 +192,7 @@ class YooKassaWebhookAPIView(APIView):
                 order = model.objects.filter(pk=order_id, provider_payment_id__isnull=True).first()
             if order is not None:
                 break
-        if order is None:
+        if order is None or getattr(order, 'is_trial', False):
             return Response(status=status.HTTP_200_OK)
         try:
             refresh(order, provider_id)

@@ -10,6 +10,7 @@ from .prompt import get_nutrition_ai_analysis
 
 logger = logging.getLogger(__name__)
 VOLUME_PATTERN = re.compile(r'\d\s*(?:мл|л|литр\w*|миллилитр\w*|ml|l|lit[er]+s?)\b', re.IGNORECASE)
+PERCENT_PATTERN = re.compile(r'[%％﹪]|процент|percent|foiz', re.IGNORECASE)
 
 
 def calorie_goals_by_date(profile, dates):
@@ -97,7 +98,10 @@ def calculate_monthly_nutrition_stats(profile, report_at=None):
 
     goals = calorie_goals_by_date(profile, dates_list)
     daily_calories = {day: totals['kcal'] for day, totals in daily_totals.items()}
-    percentages_list = [calorie_goal_percentage(daily_calories.get(day, 0), goals[day]) for day in dates_list]
+    percentages_list = [
+        calorie_goal_percentage(daily_calories[day], goals[day]) if day in daily_calories else None
+        for day in dates_list
+    ]
 
     return {
         "dates_list": dates_list,
@@ -129,16 +133,9 @@ def calculate_monthly_nutrition_stats(profile, report_at=None):
 
 
 def update_nutrition_ai_report_for_profile(profile, stats):
-    # The PDF adds the measured water volume directly from the same stats used in its table.
+    # Water and daily goal percentages are rendered from the calculations, never from generated prose.
     payload_for_ai = {
-        "has_goal": stats["has_goal"],
-        "user_goal": stats["goal"],
         "monthly_averages": {key: value for key, value in stats['averages'].items() if key != 'water_liters'},
-        "instruction": (
-            "Цель по калориям НЕ задана. СТРОГО ЗАПРЕЩЕНО сравнивать питание с какой-либо целью или упоминать прежние цели."
-            if not stats["has_goal"]
-            else f"Актуальная цель по калориям: {stats['goal']['calories']} ккал. Используй строго эти актуальные цифры."
-        ),
     }
 
     try:
@@ -146,7 +143,9 @@ def update_nutrition_ai_report_for_profile(profile, stats):
         defaults = {}
         for field in ('diet_report', 'general_recommendations'):
             value = ai_res.get(field) or ''
-            defaults[field] = value if isinstance(value, str) and not VOLUME_PATTERN.search(value) else ''
+            defaults[field] = value if (
+                isinstance(value, str) and not VOLUME_PATTERN.search(value) and not PERCENT_PATTERN.search(value)
+            ) else ''
 
         report, _ = CaloriesReportProfile.objects.update_or_create(
             profile=profile,

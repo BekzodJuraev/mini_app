@@ -1,4 +1,6 @@
 from rest_framework import serializers
+import config
+from .max_bot import verified_max_id
 from .models import ConsultationPayment
 from .models import Profile,Categories_Quest,Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,Notification_drugs,NutritionGoal,Test,Question,Notification,NutritionGoalPet,PetCalories,Notification_Pet_drugs,Tests_Pet,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent,DoctorProfile, Consultation, ConsultationMessage,DoctorWithdrawal
     #,DigestiveSystem,DentalJawSystem,EndocrineSystem,CardiovascularSystem,MentalHealthSystem,ImmuneSystem,RespiratorySystem,HematopoieticMetabolicSystem,SkeletalMuscleSystem,SensorySystem,ExcretorySystem
@@ -206,7 +208,25 @@ class NotificatonSer(serializers.ModelSerializer):
         model=Notification
         fields=['notification_name','check_is']
 
+class RegistrationMaxDataField(serializers.CharField):
+    def __init__(self):
+        super().__init__(
+            source='max_id', write_only=True, required=False, max_length=16384, trim_whitespace=False,
+            help_text='Строка window.WebApp.initData из MAX. Достаточно передать на одном этапе регистрации.',
+        )
+
+    def run_validation(self, data=serializers.empty):
+        value = super().run_validation(data)
+        if not config.MAX_BOT:
+            raise serializers.ValidationError('Привязка MAX временно недоступна.')
+        try:
+            return verified_max_id(value, config.MAX_BOT)
+        except (ValueError, KeyError):
+            raise serializers.ValidationError('Откройте мини-приложение в MAX заново и повторите регистрацию.')
+
+
 class RegistrationFirstSer(serializers.ModelSerializer):
+    init_data = RegistrationMaxDataField()
     login = serializers.CharField(source='username', required=True)
     password2 = serializers.CharField(write_only=True,required=True)
     email = serializers.EmailField(required=True)
@@ -238,13 +258,18 @@ class RegistrationFirstSer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['login','email', 'password', 'password2']
+        fields = ['login','email', 'password', 'password2', 'init_data']
 
     def create(self, validated_data):
 
         validated_data.pop('password2')
 
-        user = User.objects.create_user(**validated_data)
+        max_id = validated_data.pop('max_id', None)
+        with transaction.atomic():
+            user = User.objects.create_user(**validated_data)
+            if max_id is not None:
+                # A partial profile doesn't have health data to analyse yet.
+                Profile.objects.bulk_create([Profile(username=user, max_id=max_id)])
         return user
 
 class UpdateAdultCredentialsSer(serializers.Serializer):
@@ -282,6 +307,7 @@ class UpdateAdultCredentialsSer(serializers.Serializer):
             raise serializers.ValidationError("Пароли не совпадают.")
         return data
 class RegistrationSerializer(serializers.ModelSerializer):
+    init_data = RegistrationMaxDataField()
     name = serializers.CharField()
     lastname = serializers.CharField()
     middle_name = serializers.CharField()
@@ -306,7 +332,7 @@ class RegistrationSerializer(serializers.ModelSerializer):
     class Meta:
         model = Profile
         fields = [
-            'telegram_id', 'name', 'lastname', 'middle_name', 'gender',
+            'telegram_id', 'init_data', 'name', 'lastname', 'middle_name', 'gender',
             'place_of_residence', 'date_birth', 'photo', 'recent_smoke',
             'now_smoke', 'exp_smoke', 'height', 'weight', 'smoke_what',
             'smoke_day', 'ref', 'ref_family'
@@ -660,27 +686,28 @@ class ResetPasswordRequestSerializer(serializers.Serializer):
 class VerifyCodeSerializer(serializers.Serializer):
     email = serializers.EmailField()
     code = serializers.CharField(max_length=6, min_length=6)
-class ProfileSer(serializers.ModelSerializer):
-    age=serializers.IntegerField()
-    subscription_until = serializers.DateTimeField(read_only=True)
+class SubscriptionFields(serializers.Serializer):
+    subscription_until = serializers.DateTimeField(format='iso-8601', read_only=True, allow_null=True)
     has_subscription = serializers.BooleanField(read_only=True)
+    trial_available = serializers.BooleanField(read_only=True, help_text='Показать «Первые 3 месяца бесплатно».')
 
+
+class ProfileSer(SubscriptionFields, serializers.ModelSerializer):
+    age=serializers.IntegerField()
 
     class Meta:
         model=Profile
-        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until']
+        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until','trial_available']
 
 
 
-class ProfileUpdateSer(serializers.ModelSerializer):
+class ProfileUpdateSer(SubscriptionFields, serializers.ModelSerializer):
     email=serializers.EmailField(source="username.email")
     login=serializers.CharField(source="username.username")
-    subscription_until = serializers.DateTimeField(read_only=True)
-    has_subscription = serializers.BooleanField(read_only=True)
 
     class Meta:
         model=Profile
-        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until']
+        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until','trial_available']
 
     def update(self, instance, validated_data):
 
@@ -1711,6 +1738,10 @@ class ClientPayConsultationSerializer(serializers.Serializer):
 
 class ClientConsultationPaymentResponseSerializer(serializers.Serializer):
     message = serializers.CharField()
+    next_action = serializers.ChoiceField(choices=['pay', 'open_payment', 'check_payment', 'open_chat', 'new_consultation'])
+    is_chat_active = serializers.BooleanField()
+    doctor = serializers.DictField(help_text='id, full_name и specialization выбранного врача.')
+    code = serializers.CharField(required=False)
     consultation_id = serializers.IntegerField()
     status = serializers.ChoiceField(choices=Consultation.STATUS_CHOICES, help_text='Статус консультации.')
     is_paid = serializers.BooleanField(help_text='Подтверждена ли оплата консультации.')

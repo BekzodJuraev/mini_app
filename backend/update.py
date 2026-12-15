@@ -5,7 +5,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from datetime import date
 from datetime import timedelta
 from django.utils import timezone
-from django.db import models
+from django.db import models, transaction
 
 
 
@@ -174,8 +174,8 @@ def monthly_report_only_tests_decorator(model_class):
             except Exception as e:
                 print(f"Ошибка при работе ИИ в декораторе тестов: {e}")
 
-        # Запускаем сборку в фоне, чтобы не тормозить HTTP-ответ пользователю
-        Thread(target=run_analysis, daemon=True).start()
+        # The chat and its score changes must be visible to the worker's connection.
+        transaction.on_commit(lambda: Thread(target=run_analysis, daemon=True).start())
 
     model_class.save = new_save
     return model_class

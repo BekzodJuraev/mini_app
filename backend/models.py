@@ -195,7 +195,7 @@ class Choice(models.Model):
 class Profile(models.Model):
     username = models.OneToOneField(User, on_delete=models.CASCADE, related_name='profile')
     telegram_id = models.IntegerField(default=0, null=True, blank=True)
-    max_id = models.PositiveBigIntegerField(unique=True, null=True, blank=True)
+    max_id = models.PositiveBigIntegerField(null=True, blank=True, db_index=True)
     name=models.CharField(max_length=200,null=True,blank=True,default=None)
     lastname = models.CharField(max_length=200, null=True, blank=True,default=None)
     middle_name=models.CharField(max_length=200, null=True, blank=True,default=None)
@@ -279,16 +279,30 @@ class Profile(models.Model):
     #Overall_tone=models.IntegerField(default=0)
 
 
-    @cached_property
-    def subscription_until(self):
+    def _subscription_history(self):
         from config import YOOKASSA_TEST_MODE
 
-        payments = self.subscription_payments.filter(status=SubscriptionPayment.Status.SUCCEEDED)
+        payments = self.subscription_payments.all()
         if not YOOKASSA_TEST_MODE:
             payments = payments.filter(test_mode=False)
+        return payments
+
+    @property
+    def trial_available(self):
+        return not self._subscription_history().filter(
+            status__in=[SubscriptionPayment.Status.SUCCEEDED, SubscriptionPayment.Status.REFUNDED],
+        ).exists()
+
+    @cached_property
+    def subscription_until(self):
+        payments = self._subscription_history().filter(status=SubscriptionPayment.Status.SUCCEEDED)
         until = None
-        for paid_at, days in payments.order_by('paid_at', 'id').values_list('paid_at', 'period_days'):
-            until = max(until or paid_at, paid_at) + timedelta(days=days)
+        for paid_at, days, trial_until in payments.order_by('paid_at', 'id').values_list(
+            'paid_at', 'period_days', 'trial_until',
+        ):
+            # The trial preserves the local time of day across daylight-saving changes.
+            duration = trial_until - paid_at if trial_until else timedelta(days=days)
+            until = max(until or paid_at, paid_at) + duration
         return until
 
     @property
@@ -326,9 +340,18 @@ class YooKassaOrder(models.Model):
 class SubscriptionPayment(YooKassaOrder):
     profile = models.ForeignKey(Profile, on_delete=models.CASCADE, related_name='subscription_payments')
     period_days = models.PositiveSmallIntegerField(default=30)
+    trial_until = models.DateTimeField(null=True, blank=True)
+
+    @property
+    def is_trial(self):
+        return self.trial_until is not None
 
     class Meta:
         constraints = [
+            models.UniqueConstraint(
+                fields=['profile', 'test_mode'], condition=models.Q(trial_until__isnull=False),
+                name='one_subscription_trial_per_profile',
+            ),
             models.UniqueConstraint(
                 fields=['profile', 'shop_id', 'test_mode'],
                 condition=models.Q(status__in=['creating', 'pending']),
@@ -806,6 +829,8 @@ class Chat(models.Model):
         'Profile', on_delete=models.CASCADE, related_name='chat', verbose_name="Профиль"
     )
     question=models.TextField(null=True, default=None)
+    # NULL denotes messages saved before health events were recorded.
+    health_events = models.JSONField(null=True, blank=True)
     answer=models.TextField(null=True, default=None)
     created_at = models.DateTimeField(auto_now_add=True,null=True)
 

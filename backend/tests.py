@@ -361,21 +361,16 @@ class ChatHealthUpdateTests(TestCase):
         initial = {self.system_name: dict.fromkeys(self.initial_scores[self.system_name], 8.7), 'Иммунная система': 9.6}
         Profile.objects.filter(pk=self.profile.pk).update(health_system=initial)
 
-        for complaint, severe, joint_score, overall in (
-            ('Лодыжка немного болит, отёка нет, хожу как обычно.', False, 8.7, 8.7),
-            ('Лодыжка сильно опухла, болит даже в покое. Я совсем не могу наступить на ногу.', True, 2.5, 7.7),
+        for complaint, joint_score, overall in (
+            ('Лодыжка немного болит, отёка нет, хожу как обычно.', 8.7, 8.5),
+            ('Лодыжка сильно опухла, болит даже в покое. Я совсем не могу наступить на ногу.', 2.5, 3.9),
         ):
             with self.subTest(complaint=complaint):
-                updated = deepcopy(initial)
-                updated['severe_joint_mobility_limitation'] = severe
-                if severe:
-                    updated[self.system_name]['Гибкость суставов'] = 8.6
                 completion.side_effect = [
                     self.reply('user_info, health_update'), self.reply(self.generic_reply),
-                    {'choices': [{'message': {'content': json.dumps(updated, ensure_ascii=False)}}]},
                 ]
                 self.assertEqual(self.client.post('/api/profile/chat', {'message': complaint}, format='json').status_code, 200)
-                thread.call_args.kwargs['target']()
+                thread.assert_not_called()
                 response = self.client.get('/api/profile/healthsystem')
                 stats = {item['name']: item['value'] for item in response.data['health_system']}
                 self.assertEqual(stats[self.system_name]['Гибкость суставов'], joint_score)

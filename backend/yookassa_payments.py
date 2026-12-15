@@ -4,12 +4,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import requests
+from dateutil.relativedelta import relativedelta
 from django.db import transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 import config
 from .models import Profile, SubscriptionPayment
+from .profile_time import get_profile_timezone
 
 
 YOO_API = 'https://api.yookassa.ru/v3'
@@ -187,10 +189,27 @@ def finalize_authorization(order):
     )
 
 
-def checkout(profile):
-    price, return_url = _checkout_terms()
+def checkout(profile, *, trial_only=False):
     with transaction.atomic():
-        Profile.objects.select_for_update().get(pk=profile.pk)
+        profile = Profile.objects.select_for_update().get(pk=profile.pk)
+        if profile.trial_available:
+            started = timezone.localtime(timezone=get_profile_timezone(profile))
+            expires = started + relativedelta(months=3)
+            return SubscriptionPayment.objects.get_or_create(
+                profile=profile, trial_until__isnull=False, test_mode=config.YOOKASSA_TEST_MODE,
+                defaults={
+                    'shop_id': '', 'return_url': '', 'amount': Decimal('0.00'),
+                    'status': SubscriptionPayment.Status.SUCCEEDED, 'paid_at': started,
+                    'period_days': (expires.date() - started.date()).days, 'trial_until': expires,
+                },
+            )
+        if trial_only:
+            # A retried free confirmation must never create a paid checkout.
+            trial = profile.subscription_payments.filter(
+                trial_until__isnull=False, test_mode=config.YOOKASSA_TEST_MODE,
+            ).first()
+            return trial, False
+        price, return_url = _checkout_terms()
         orders = SubscriptionPayment.objects.filter(
             profile=profile, shop_id=config.YOOKASSA_SHOP_ID, test_mode=config.YOOKASSA_TEST_MODE,
         )

@@ -1,6 +1,7 @@
 from django.urls import path,include
 from . import views
 from .subscription_views import SubscriptionPaymentStatusAPIView, YooKassaCheckoutAPIView, YooKassaWebhookAPIView
+from .max_webhook import MaxWebhookAPIView
 urlpatterns=[
  path('api/register/first',views.RegisterFirstAPIView.as_view(),name='register1'),
  path('api/register/second',views.RegisterAPIView.as_view(),name='register'),
@@ -28,6 +29,7 @@ urlpatterns=[
 
 #Asd
  path('api/login',views.LoginAPIView.as_view(),name='login'),
+ path('api/max/webhook', MaxWebhookAPIView.as_view(), name='max-webhook'),
  path('api/subscription/yookassa/checkout', YooKassaCheckoutAPIView.as_view(), name='yookassa-checkout'),
  path('api/subscription/yookassa/webhook', YooKassaWebhookAPIView.as_view(), name='yookassa-webhook'),
  path('api/subscription/payments/<uuid:payment_id>', SubscriptionPaymentStatusAPIView.as_view(), name='subscription-payment'),

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from django.contrib.auth.models import User
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from django_q.models import Schedule
@@ -85,7 +86,7 @@ class MaxAuthTests(TestCase):
         self.assertEqual(self.profile.telegram_id, 5678)
         self.assertEqual(self.profile.max_id, self.max_id)
 
-    def test_rejects_bad_launch_and_max_id_already_linked_to_other_user(self):
+    def test_rejects_bad_launch_but_allows_same_max_for_two_profiles(self):
         self.assertEqual(self.client.post('/api/login', {'init_data': max_launch(self.max_id)}, format='json').status_code, 400)
         valid = max_launch(self.max_id)
         for launch in (valid.replace(str(self.max_id), '7000000001'), valid + '&auth_date=1',
@@ -99,12 +100,23 @@ class MaxAuthTests(TestCase):
 
         other_user = User.objects.create_user('different-account')
         other_profile = Profile.objects.bulk_create([Profile(username=other_user, max_id=self.max_id)])[0]
-        response = self.login(init_data=valid, telegram_id=9999)
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(Profile.objects.get(max_id=self.max_id).pk, other_profile.pk)
+        response = self.login(init_data=valid)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['token'], self.token)
+        self.assertCountEqual(Profile.objects.filter(max_id=self.max_id).values_list('pk', flat=True),
+                              [other_profile.pk, self.profile.pk])
         self.profile.refresh_from_db()
         self.assertEqual(self.profile.telegram_id, 1234)
-        self.assertIsNone(self.profile.max_id)
+        self.assertEqual(self.profile.max_id, self.max_id)
+
+    def test_rejects_invalid_max_registration_without_creating_account(self):
+        response = self.client.post('/api/register/first', {
+            'login': 'invalid-launch', 'email': 'bad-max@example.invalid', 'init_data': 'bad',
+            'password': 'test-account-password', 'password2': 'test-account-password',
+        }, format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('init_data', response.data)
+        self.assertFalse(User.objects.filter(username='invalid-launch').exists())
 
     def test_basic_login_works_without_configuring_max_bot(self):
         with patch('config.MAX_BOT', ''):
@@ -116,12 +128,15 @@ class MaxAuthTests(TestCase):
     @patch('backend.serializers.Thread')
     @patch('backend.update.Thread')
     def test_new_max_account_can_complete_existing_profile_registration(self, *_):
+        self.assertEqual(self.login(init_data=max_launch(self.max_id)).status_code, 200)
         client = APIClient()
         response = client.post('/api/register/first', {
             'login': 'max-only-qa', 'email': 'qa-max@example.invalid',
+            'init_data': max_launch(self.max_id),
             'password': 'test-account-password', 'password2': 'test-account-password',
         }, format='json')
         self.assertEqual(response.status_code, 201)
+        self.assertEqual(Profile.objects.get(username__username='max-only-qa').max_id, self.max_id)
         response = client.post('/api/login', {
             'init_data': max_launch(self.max_id), 'login': 'max-only-qa', 'password': 'test-account-password',
         }, format='json')
@@ -140,6 +155,32 @@ class MaxAuthTests(TestCase):
         self.assertEqual(profile.pk, pending_profile.pk)
         self.assertFalse(profile.telegram_id)
         self.assertEqual(profile.max_id, self.max_id)
+        self.assertEqual(client.post('/api/logout').status_code, 200)
+        client.credentials()
+        login = client.post('/api/login', {
+            'init_data': max_launch(self.max_id), 'login': 'max-only-qa', 'password': 'test-account-password',
+        }, format='json')
+        self.assertEqual(login.status_code, 200)
+        client.credentials(HTTP_AUTHORIZATION=f'Token {login.data["token"]}')
+        self.assertEqual(client.get('/api/profile/main').data['place_of_residence'], 'Москва')
+        self.assertEqual(self.login(init_data=max_launch(self.max_id)).status_code, 200)
+
+    @patch('backend.serializers.Thread')
+    @patch('backend.update.Thread')
+    def test_init_data_can_be_sent_only_on_second_step(self, *_):
+        response = self.client.post('/api/register/first', {
+            'login': 'second-qa', 'email': 'second-max@example.invalid',
+            'password': 'test-account-password', 'password2': 'test-account-password',
+        }, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {response.data["token"]}')
+        result = self.client.post('/api/register/second', {
+            'name': 'Дарья', 'lastname': 'Фамилия', 'middle_name': 'Отчество', 'gender': 'female',
+            'place_of_residence': 'Москва', 'date_birth': '1990-01-01', 'height': 165, 'weight': 60,
+            'recent_smoke': 'no', 'now_smoke': 'no', 'init_data': max_launch(self.max_id),
+        }, format='json')
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(Profile.objects.get(username__username='second-qa').max_id, self.max_id)
 
 
 @patch('config.MAX_BOT', BOT_TOKEN)
@@ -247,12 +288,43 @@ class MessengerNotificationTests(TestCase):
 @patch('config.MAX_BOT', BOT_TOKEN)
 class MaxBotClientTests(SimpleTestCase):
     @patch('backend.max_bot.requests.post')
+    def test_register_webhook_and_receive_start(self, post):
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {'success': True}
+        call_command('setup_max_webhook', 'https://backend.example.com/', stdout=Mock())
+        payload = post.call_args.kwargs['json']
+        self.assertEqual(payload['url'], 'https://backend.example.com/api/max/webhook')
+        self.assertEqual(payload['update_types'], ['bot_started', 'message_created'])
+        post.reset_mock()
+        client = APIClient()
+        url = '/api/max/webhook'
+        start = {'update_type': 'bot_started', 'timestamp': 123, 'user': {'user_id': 445}}
+        self.assertEqual(client.post(url, start, format='json').status_code, 403)
+        post.assert_not_called()
+        client.credentials(HTTP_X_MAX_BOT_API_SECRET=payload['secret'])
+        for _ in range(2):
+            self.assertEqual(client.post(url, start, format='json').status_code, 200)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs['params'], {'user_id': 445})
+        body = post.call_args.kwargs['json']
+        self.assertIn('Добро пожаловать!', body['text'])
+        self.assertEqual(body['attachments'][0]['payload']['buttons'][0][0]['type'], 'open_app')
+        for command in ('/start payload', '/starter', 'привет'):
+            event = {'update_type': 'message_created', 'message': {
+                'body': {'text': command, 'mid': command}, 'sender': {'user_id': 446},
+            }}
+            self.assertEqual(client.post(url, event, format='json').status_code, 200)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args.kwargs['params'], {'user_id': 446})
+
+    @patch('backend.max_bot.requests.post')
     def test_sends_message_to_max_user_id_using_bot_token(self, post):
         post.return_value.status_code = 200
         max_bot.send_message(6000000001, 'Напоминание')
         self.assertEqual(post.call_args.args[0], 'https://platform-api2.max.ru/messages')
         self.assertEqual(post.call_args.kwargs['params'], {'user_id': 6000000001})
         self.assertEqual(post.call_args.kwargs['headers'], {'Authorization': BOT_TOKEN})
+        self.assertEqual(post.call_args.kwargs['verify'], max_bot.MAX_CA)
 
     @patch('backend.max_bot.sleep')
     @patch('backend.max_bot.requests.post')

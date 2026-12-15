@@ -62,6 +62,9 @@ LABELS = {
     'Сводка состояния здоровья на основе всех шкал': ('Summary of all health indicators', 'Barcha salomatlik ko‘rsatkichlari xulosasi'),
     'Краткий отчет по здоровью': ('Health overview', 'Salomatlik haqida qisqacha hisobot'),
     'Анализ динамики здоровья': ('Changes in health indicators', 'Salomatlik ko‘rsatkichlari dinamikasi'),
+    'По сообщениям пользователя за последние 30 дней': (
+        'As reported by the user over the last 30 days', 'Foydalanuvchining oxirgi 30 kundagi xabarlari',
+    ),
     'Сравнение с нормами по возрасту и полу': ('Comparison with age and sex reference ranges', 'Yosh va jins me’yorlari bilan taqqoslash'),
     'Краткие персональные рекомендации': ('Personal recommendations', 'Shaxsiy tavsiyalar'),
     'Данные не указаны': ('No data provided', 'Ma’lumot kiritilmagan'),

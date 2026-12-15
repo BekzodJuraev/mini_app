@@ -54,7 +54,14 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(response.data['payment_status'], 'pending')
         self.assertFalse(response.data['is_paid'])
         self.assertIsNone(response.data['room_name'])
-        self.assertEqual(self.client.get(self.chat).status_code, 409)
+        self.assertEqual(response.data['next_action'], 'open_payment')
+        self.assertFalse(response.data['is_chat_active'])
+        self.assertEqual(response.data['confirmation_url'], 'https://yoomoney.ru/checkout/example')
+        restore = self.client.get(self.chat)
+        self.assertEqual(restore.status_code, 409)
+        self.assertEqual(restore.data['next_action'], 'open_payment')
+        self.assertEqual(restore.data['confirmation_url'], response.data['confirmation_url'])
+        self.assertEqual(restore.data['doctor']['full_name'], self.doctor.full_name)
         self.assertEqual(APIClient().get(f'/api/doctor/chat/{self.consultation.pk}?telegram_id=123').status_code, 409)
         return ConsultationPayment.objects.get()
 
@@ -78,6 +85,26 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(api.call_args.args[0], 'GET')
         self.assertEqual(ConsultationPayment.objects.count(), 1)
 
+    def test_resume_after_network_timeout_reuses_order_and_stays_out_of_chat(self, api):
+        self.assertEqual(self.client.get(self.chat).data['next_action'], 'pay')
+        api.side_effect = requests.ReadTimeout
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            self.assertEqual(self.client.post(self.url).status_code, 502)
+        order = ConsultationPayment.objects.get()
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'pay')
+        self.assertFalse(self.client.get(self.chat).data['is_chat_active'])
+        api.side_effect = None
+        api.return_value = self.reply(order.pk)
+        retry = self.client.post(self.url)
+        self.assertEqual(api.call_args.kwargs['headers']['Idempotence-Key'], str(order.pk))
+        self.assertEqual(retry.data['next_action'], 'open_payment')
+        self.assertEqual(ConsultationPayment.objects.count(), 1)
+        api.return_value = self.reply(order.pk, confirmation={})
+        self.assertEqual(self.client.get(self.url).data['confirmation_url'], retry.data['confirmation_url'])
+        api.return_value = self.reply(order.pk, state='canceled')
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'pay')
+        self.assertFalse(self.client.get(self.chat).data['confirmation_url'])
+
     def test_verified_capture_activates_chat_once(self, api):
         order = self.open_checkout(api)
         api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'succeeded')]
@@ -89,6 +116,7 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(self.consultation.status, 'active')
         self.assertEqual(self.consultation.messages.count(), 1)
         self.assertEqual(self.client.get(self.chat).status_code, 200)
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'open_chat')
 
         api.side_effect = None
         api.return_value = self.reply(order.pk, 'succeeded')
@@ -106,6 +134,7 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(self.consultation.status, 'waiting_payment')
         self.assertFalse(self.consultation.is_paid)
         self.assertEqual(self.client.get(self.chat).status_code, 409)
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'pay')
 
     @patch('backend.views.match_online_doctor_with_ai')
     def test_replacement_before_checkout_requires_client_to_accept_new_price(self, match, api):
@@ -132,6 +161,7 @@ class ConsultationPaymentTests(TestCase):
         self.consultation.refresh_from_db()
         self.assertEqual(self.consultation.status, 'payment_processing')
         self.assertFalse(self.consultation.is_paid)
+        self.assertEqual(self.client.get(self.chat).data['next_action'], 'check_payment')
 
         api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'succeeded')]
         response = self.client.get(self.url)
