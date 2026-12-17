@@ -245,6 +245,11 @@ class Profile(models.Model):
     diary_plus=models.TextField(null=True,default=None)
 
     analysis_risk=models.TextField(null=True,default=None)
+    notification_language = models.CharField(
+        "Язык уведомлений", max_length=2, default="ru",
+        choices=(("ru", "Русский"), ("en", "English"), ("uz", "O‘zbekcha")),
+        help_text="Язык напоминаний в Telegram и MAX. При смене языка приложения передайте ru, en или uz.",
+    )
     notification_drugs=models.BooleanField(default=True)
     notification_health = models.BooleanField(default=True)
     notification_calories = models.BooleanField(default=True)
@@ -312,6 +317,18 @@ class Profile(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class MaxLastLogin(models.Model):
+    """One active account per MAX user. Deleting the account token also clears auto-login."""
+    max_id = models.PositiveBigIntegerField(primary_key=True)
+    token = models.OneToOneField('authtoken.Token', on_delete=models.CASCADE, related_name='max_last_login')
+
+    @classmethod
+    @transaction.atomic
+    def remember(cls, max_id, token):
+        cls.objects.filter(token=token).exclude(max_id=max_id).delete()
+        cls.objects.update_or_create(max_id=max_id, defaults={'token': token})
 
 
 class YooKassaOrder(models.Model):
@@ -1221,14 +1238,17 @@ class ConsultationSettings(models.Model):
     def __str__(self):
         return f"Комиссия сервиса: {self.commission_percent}%"
 class DoctorProfile(models.Model):
-    """
-    Отдельная независимая модель врача (идентификация строго по telegram_id).
-    """
+    """В telegram_id хранится общий идентификатор врача для совместимости с API."""
     telegram_id = models.CharField(
         max_length=100,
         unique=True,
-        verbose_name="Telegram ID или МАХ ID",
-        help_text="Введите числовой Telegram ID (например, 123456789) или МАХ ID"
+        verbose_name="Telegram ID или MAX ID",
+        help_text="Введите числовой Telegram ID или MAX ID."
+    )
+    id_platform = models.CharField(
+        "Платформа", max_length=8, blank=True, default="",
+        choices=(("", "Не указана"), ("max", "MAX"), ("telegram", "Telegram")),
+        help_text="Определяет подпись ID в карточке врача. Если платформа неизвестна, оставьте «Не указана».",
     )
     full_name = models.CharField(max_length=255, verbose_name="ФИО врача")
     photo = models.ImageField(
@@ -1303,7 +1323,8 @@ class DoctorProfile(models.Model):
         return bool(self.short_description and self.short_description.strip()) and self.consultation_price > 0
 
     def __str__(self):
-        return f"{self.full_name} ({self.specialization}) [TG: {self.telegram_id}]"
+        label = {"max": "MAX ID", "telegram": "Telegram ID"}.get(self.id_platform, "ID")
+        return f"{self.full_name} ({self.specialization}) [{label}: {self.telegram_id}]"
 
 
 class Consultation(models.Model):

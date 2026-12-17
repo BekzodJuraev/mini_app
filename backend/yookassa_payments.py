@@ -28,6 +28,18 @@ class PaymentVerificationError(Exception):
     pass
 
 
+class PaymentPlatformConflict(Exception):
+    """A pending provider checkout already has an immutable return URL."""
+
+
+def check_return_platform(order, return_url):
+    if order.status in OPEN_STATUSES and (
+        (urlsplit(order.return_url).hostname == 'max.ru') != (urlsplit(return_url).hostname == 'max.ru')
+    ):
+        raise PaymentPlatformConflict
+    return order
+
+
 def _merchant_configured():
     return (
         config.YOOKASSA_SHOP_ID.isascii() and config.YOOKASSA_SHOP_ID.isdigit()
@@ -43,18 +55,21 @@ def _https_url(value):
     return url
 
 
-def checkout_return_url():
+def checkout_return_url(platform=None):
     if not _merchant_configured():
         raise CheckoutUnavailable
     try:
-        _https_url(config.YOOKASSA_RETURN_URL)
+        value = config.YOOKASSA_RETURN_URL_MAX if platform == 'max' else config.YOOKASSA_RETURN_URL
+        url = _https_url(value)
+        if platform == 'max' and (url.hostname != 'max.ru' or not url.path.strip('/')):
+            raise CheckoutUnavailable
     except ValueError as error:
         raise CheckoutUnavailable from error
-    return config.YOOKASSA_RETURN_URL
+    return value
 
 
-def _checkout_terms():
-    return_url = checkout_return_url()
+def _checkout_terms(platform):
+    return_url = checkout_return_url(platform)
     try:
         price = Decimal(config.MEDAVATAR_PLUS_PRICE_RUB)
         if not price.is_finite() or not 0 < price <= Decimal('99999999.99') or price != price.quantize(Decimal('.01')):
@@ -83,6 +98,10 @@ def _api_request(method, path, **kwargs):
 
 def _return_url(order, consultation_id=None):
     url = _https_url(order.return_url)
+    if url.hostname == 'max.ru':
+        # MAX forwards the startapp payload to the WebApp, not arbitrary URL parameters.
+        payload = f'consultation_{consultation_id}_{order.pk}' if consultation_id else f'payment_{order.pk}'
+        return urlunsplit(url._replace(query=urlencode({'startapp': payload}), fragment=''))
     query = [(key, value) for key, value in parse_qsl(url.query, keep_blank_values=True) if key != 'payment_id']
     query.append(('payment_id', str(order.pk)))
     if consultation_id:
@@ -189,7 +208,7 @@ def finalize_authorization(order):
     )
 
 
-def checkout(profile, *, trial_only=False):
+def checkout(profile, *, trial_only=False, platform=None):
     with transaction.atomic():
         profile = Profile.objects.select_for_update().get(pk=profile.pk)
         if profile.trial_available:
@@ -209,7 +228,7 @@ def checkout(profile, *, trial_only=False):
                 trial_until__isnull=False, test_mode=config.YOOKASSA_TEST_MODE,
             ).first()
             return trial, False
-        price, return_url = _checkout_terms()
+        price, return_url = _checkout_terms(platform)
         orders = SubscriptionPayment.objects.filter(
             profile=profile, shop_id=config.YOOKASSA_SHOP_ID, test_mode=config.YOOKASSA_TEST_MODE,
         )
@@ -224,7 +243,9 @@ def checkout(profile, *, trial_only=False):
         )
 
     if order.provider_payment_id:
-        return refresh_payment(order), created
+        payment = refresh_payment(order)
+        return check_return_platform(payment, return_url), created
+    check_return_platform(order, return_url)
     # A timed-out provider request can be retried safely only within YooKassa's idempotency window.
     if timezone.now() - order.created_at >= CREATE_RETRY_WINDOW:
         raise CheckoutUnavailable

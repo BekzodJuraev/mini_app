@@ -85,6 +85,15 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(api.call_args.args[0], 'GET')
         self.assertEqual(ConsultationPayment.objects.count(), 1)
 
+    @patch('config.YOOKASSA_RETURN_URL_MAX', 'https://max.ru/test_bot?startapp=payment')
+    def test_max_consultation_return_includes_consultation_and_order(self, api):
+        api.side_effect = lambda *_args, **kwargs: self.reply(kwargs['json']['metadata']['medavatar_payment_id'])
+        response = self.client.post(self.url, {'platform': 'max'}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(api.call_args.kwargs['json']['confirmation']['return_url'],
+                         f'https://max.ru/test_bot?startapp=consultation_{self.consultation.pk}_{response.data["payment_id"]}')
+        self.assertEqual(response.data['next_action'], 'open_payment')
+
     def test_resume_after_network_timeout_reuses_order_and_stays_out_of_chat(self, api):
         self.assertEqual(self.client.get(self.chat).data['next_action'], 'pay')
         api.side_effect = requests.ReadTimeout

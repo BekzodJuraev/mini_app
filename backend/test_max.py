@@ -52,6 +52,50 @@ class MaxAuthTests(TestCase):
             'login': self.user.username, 'password': 'test-account-password', **fields,
         }, format='json')
 
+    def restore(self, launch=None):
+        return APIClient().post('/api/login/max', {'init_data': launch or max_launch(self.max_id)}, format='json')
+
+    def test_switch_with_older_signed_launch_restore_fresh_then_logout(self):
+        marina = User.objects.create_user('marina', password='second-password')
+        Profile.objects.bulk_create([Profile(username=marina, max_id=self.max_id, date_birth=date(1990, 1, 1))])
+        self.assertEqual(self.restore().status_code, 404)
+        self.login(init_data=max_launch(self.max_id))
+        self.assertEqual(self.restore().data['token'], self.token)
+        self.assertEqual(self.telegram.post('/api/logout').status_code, 200)
+        self.assertEqual(self.restore().status_code, 404)
+
+        old = max_launch(self.max_id, since=timedelta(hours=3))
+        switched = self.login(login='marina', password='second-password', init_data=old)
+        self.assertEqual(switched.status_code, 200)
+        self.assertNotEqual(switched.data['token'], self.token)
+        self.assertEqual(self.restore(old).status_code, 401)
+        self.assertEqual(self.restore().data, {'token': switched.data['token'], 'profile_completed': True})
+        self.assertEqual(self.restore(max_launch(self.max_id + 1)).status_code, 404)
+        self.assertEqual(self.restore(old + '&auth_date=2').status_code, 401)
+        self.assertEqual(self.login(init_data=old, password='wrong').status_code, 401)
+        self.assertEqual(self.restore().data['token'], switched.data['token'])
+        self.assertEqual(self.login(init_data=old).status_code, 200)
+        self.assertEqual(self.restore().data['token'], Token.objects.get(user=self.user).key)
+        Token.objects.get(user=marina).delete()
+        self.assertEqual(self.restore().status_code, 200)
+        Token.objects.get(user=self.user).delete()
+        self.login()
+        self.assertEqual(self.restore().status_code, 404)
+
+    def test_restore_ignores_inactive_or_relinked_accounts_and_rejects_bad_signatures(self):
+        launch = max_launch(self.max_id)
+        self.login(init_data=launch)
+        bad = launch.replace(str(self.max_id), '7000000001')
+        self.assertEqual(self.restore(bad).status_code, 401)
+        self.assertEqual(self.login(init_data=bad).status_code, 401)
+        self.assertEqual(self.restore(max_launch(self.max_id, since=-timedelta(hours=1))).status_code, 401)
+        self.assertEqual(self.client.post('/api/login/max', {'max_id': self.max_id}).status_code, 400)
+        self.login(init_data=max_launch(self.max_id + 1))
+        self.assertEqual(self.restore().status_code, 404)
+        self.assertEqual(self.restore(max_launch(self.max_id + 1)).data['token'], self.token)
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        self.assertEqual(self.restore(max_launch(self.max_id + 1)).status_code, 404)
+
     @patch('backend.update.Thread')
     def test_links_max_for_delivery_and_returns_the_same_account_token(self, start_analysis):
         response = self.login(init_data=max_launch(self.max_id))
@@ -137,6 +181,7 @@ class MaxAuthTests(TestCase):
         }, format='json')
         self.assertEqual(response.status_code, 201)
         self.assertEqual(Profile.objects.get(username__username='max-only-qa').max_id, self.max_id)
+        self.assertEqual(self.restore().data, {'token': response.data['token'], 'profile_completed': False})
         response = client.post('/api/login', {
             'init_data': max_launch(self.max_id), 'login': 'max-only-qa', 'password': 'test-account-password',
         }, format='json')
@@ -181,6 +226,7 @@ class MaxAuthTests(TestCase):
         }, format='json')
         self.assertEqual(result.status_code, 201)
         self.assertEqual(Profile.objects.get(username__username='second-qa').max_id, self.max_id)
+        self.assertEqual(self.restore().data, {'token': response.data['token'], 'profile_completed': True})
 
 
 @patch('config.MAX_BOT', BOT_TOKEN)
@@ -307,15 +353,23 @@ class MaxBotClientTests(SimpleTestCase):
         post.assert_called_once()
         self.assertEqual(post.call_args.kwargs['params'], {'user_id': 445})
         body = post.call_args.kwargs['json']
-        self.assertIn('Добро пожаловать!', body['text'])
-        self.assertEqual(body['attachments'][0]['payload']['buttons'][0][0]['type'], 'open_app')
-        for command in ('/start payload', '/starter', 'привет'):
+        self.assertEqual(body['text'], 'Добро пожаловать! Нажмите на кнопку ниже для открытия Web App.')
+        button = body['attachments'][0]['payload']['buttons'][0][0]
+        self.assertEqual(button['type'], 'open_app')
+        self.assertEqual(button['text'], 'Открыть Web App')
+        for command in ('/start', '/start payload', '/starter', 'привет'):
+            post.reset_mock()
             event = {'update_type': 'message_created', 'message': {
                 'body': {'text': command, 'mid': command}, 'sender': {'user_id': 446},
+                'recipient': {'chat_type': 'dialog'},
             }}
             self.assertEqual(client.post(url, event, format='json').status_code, 200)
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(post.call_args.kwargs['params'], {'user_id': 446})
+            if command in ('/start', '/start payload'):
+                post.assert_called_once()
+                self.assertEqual(post.call_args.kwargs['params'], {'user_id': 446})
+                self.assertEqual(post.call_args.kwargs['json'], body)
+            else:
+                post.assert_not_called()
 
     @patch('backend.max_bot.requests.post')
     def test_sends_message_to_max_user_id_using_bot_token(self, post):

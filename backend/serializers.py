@@ -1,6 +1,7 @@
 from rest_framework import serializers
 import config
 from .max_bot import verified_max_id
+from .notification_text import localized_title, notification_labels
 from .models import ConsultationPayment
 from .models import Profile,Categories_Quest,Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,Notification_drugs,NutritionGoal,Test,Question,Notification,NutritionGoalPet,PetCalories,Notification_Pet_drugs,Tests_Pet,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent,DoctorProfile, Consultation, ConsultationMessage,DoctorWithdrawal
     #,DigestiveSystem,DentalJawSystem,EndocrineSystem,CardiovascularSystem,MentalHealthSystem,ImmuneSystem,RespiratorySystem,HematopoieticMetabolicSystem,SkeletalMuscleSystem,SensorySystem,ExcretorySystem
@@ -202,11 +203,24 @@ class SetResetPasswordSer(serializers.Serializer):
 
 
 
-class NotificatonSer(serializers.ModelSerializer):
+class LocalizedNotificationSerializer(serializers.ModelSerializer):
+    button_text = serializers.CharField(read_only=True, allow_null=True, help_text="Текст кнопки для обновления данных.")
+    title_field = "name"
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data[self.title_field], data["button_text"] = localized_title(
+            data[self.title_field], self.context.get("language", "ru")
+        )
+        return data
+
+
+class NotificatonSer(LocalizedNotificationSerializer):
+    title_field = "notification_name"
 
     class Meta:
         model=Notification
-        fields=['notification_name','check_is']
+        fields=['notification_name','check_is','button_text']
 
 class RegistrationMaxDataField(serializers.CharField):
     def __init__(self):
@@ -672,6 +686,13 @@ class RelationshipBabySer(serializers.ModelSerializer):
 
 
 
+class MaxLoginSerializer(serializers.Serializer):
+    init_data = serializers.CharField(
+        max_length=16384, trim_whitespace=False, write_only=True,
+        help_text='Свежая подписанная строка window.WebApp.initData из MAX без дополнительного декодирования.',
+    )
+
+
 class LoginSer(serializers.Serializer):
     telegram_id = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=2**63 - 1, write_only=True)
     init_data = serializers.CharField(
@@ -694,10 +715,16 @@ class SubscriptionFields(serializers.Serializer):
 
 class ProfileSer(SubscriptionFields, serializers.ModelSerializer):
     age=serializers.IntegerField()
+    notification_labels = serializers.SerializerMethodField(
+        help_text="Подписи для локальных уведомлений и кнопки в колокольчике на языке приложения."
+    )
+
+    def get_notification_labels(self, obj) -> dict:
+        return notification_labels(self.context.get("language", obj.notification_language))
 
     class Meta:
         model=Profile
-        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until','trial_available']
+        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until','trial_available','notification_labels']
 
 
 
@@ -707,9 +734,15 @@ class ProfileUpdateSer(SubscriptionFields, serializers.ModelSerializer):
 
     class Meta:
         model=Profile
-        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until','trial_available']
+        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_language','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until','trial_available']
 
     def update(self, instance, validated_data):
+
+        # A language switch alone should not start the profile's health analysis jobs.
+        if validated_data.keys() == {"notification_language"}:
+            instance.notification_language = validated_data["notification_language"]
+            Profile.objects.filter(pk=instance.pk).update(notification_language=instance.notification_language)
+            return instance
 
         # 1. Handle the nested user data
         # Use .pop() to separate user data from profile data
@@ -881,10 +914,10 @@ class HeartMartineTestSer(serializers.Serializer):
 
 class HeartKuperTestSer(serializers.Serializer):
     distance=serializers.FloatField()
-class NotificationSer(serializers.ModelSerializer):
+class NotificationSer(LocalizedNotificationSerializer):
     class Meta:
         model=Tests
-        fields=['id','name','created_at','read',]
+        fields=['id','name','created_at','read','button_text']
 class NotificationPEtSer(serializers.ModelSerializer):
     class Meta:
         model=Tests_Pet

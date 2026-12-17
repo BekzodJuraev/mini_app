@@ -41,7 +41,7 @@ RESOLVED = re.compile(
 IMPROVED = re.compile(r'полегчало|улучш\w*|стало (?:намного |гораздо )?(?:лучше|легче)|уменьшил\w*|стих\w*')
 SYMPTOM = re.compile(
     r'\bбол(?:ит|ят|ь(?!ш)|ел)|давит|давлени|сдавл|опух|отек|одышк|задыха|тяжело дышать|'
-    r'рвот|тошн|температур|головокруж|сыпь|кашель|слабость|недомоган'
+    r'рвот|тошн|температур|головокруж|сыпь|кашель|кашляю|насморк|першит|заложен нос|слабость|недомоган'
 )
 NEGATED = re.compile(
     r'одышки нет|нет одышки|не задыхаюсь|не болит|нет боли|боли нет|нет давления в груди|'
@@ -97,7 +97,9 @@ def classify_events(message, sections=(), previous_topic=None):
                 else:
                     events.setdefault(topic, 'reported')
     if not events and not NEGATED.search(text):
-        if 'health_update' in sections or (not sections and SYMPTOM.search(text) and '?' not in text):
+        # A follow-up question must not hide a symptom statement in the same message.
+        has_personal_onset = ONSET.search(text) and SYMPTOM.search(text)
+        if 'health_update' in sections or has_personal_onset or (not sections and SYMPTOM.search(text) and '?' not in text):
             events['general'] = 'reported'
     return events
 
@@ -167,6 +169,43 @@ def save_chat(profile, question, answer, sections):
     return chat, bool(kinds) and all(kind == 'reported' for kind in kinds.values())
 
 
+MONTHS = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+          'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря')
+ONSET = re.compile(
+    r'\b(?:со?|начал(?:ись|ся|ась|ось)|появил(?:ись|ся|ась|ось))\s+'
+    r'(?:(?P<relative>позавчера(?:шнего|шней)?|вчера(?:шнего|шней)?|сегодня(?:шнего|шней)?)'
+    r'|(?P<day>\d{1,2})(?:\.(?P<number>\d{1,2})|\s+(?P<month>' + '|'.join(MONTHS) + r'))'
+    r'(?:[. ](?P<year>\d{4}))?)\b'
+    r'(?:\s+(?P<part>утра|утром|дня|днем|вечера|вечером|ночи|ночью))?\b'
+)
+
+
+def symptom_onset(message, sent_on):
+    """Resolve explicit onset against the local message date, never the export date."""
+    text = ' '.join(message.lower().replace('ё', 'е').split())
+    match = ONSET.search(text)
+    if not match:
+        return None
+    if match['relative']:
+        relative = match['relative']
+        days = 2 if relative.startswith('позавчера') else 1 if relative.startswith('вчера') else 0
+        day = sent_on - timedelta(days=days)
+    else:
+        month = int(match['number']) if match['number'] else MONTHS.index(match['month']) + 1
+        year = int(match['year'] or sent_on.year)
+        if not match['year'] and (month, int(match['day'])) > (sent_on.month, sent_on.day):
+            year -= 1
+        try:
+            day = sent_on.replace(year=year, month=month, day=int(match['day']))
+        except ValueError:
+            return None
+        if day > sent_on:
+            return None
+    part = match['part'] or ''
+    part = {'утра': 'утром', 'дня': 'днём', 'днем': 'днём', 'вечера': 'вечером', 'ночи': 'ночью'}.get(part, part)
+    return f'{day:%d.%m.%Y} {part}'.strip()
+
+
 def report_chat_events(profile, report_at):
     tz = get_profile_timezone(profile)
     first = timezone.localdate(report_at, tz) - timedelta(days=29)
@@ -180,15 +219,18 @@ def report_chat_events(profile, report_at):
         if previous_at and created - previous_at > timedelta(days=1):
             previous_topic = None
         previous_at = created
-        if stored is None:
+        if stored is None or (not stored and ONSET.search((question or '').lower())):
             kinds = classify_events(question, previous_topic=previous_topic)
         else:
             kinds = {key: event['kind'] for key, event in stored.items()}
         previous_topic = next(iter(kinds)) if len(kinds) == 1 else None
         if not kinds or not question:
             continue
+        sent = timezone.localtime(created, tz)
+        recovery_only = all(kind in ('improved', 'resolved') for kind in kinds.values())
         rows.append({
-            'дата': timezone.localtime(created, tz).strftime('%d.%m.%Y %H:%M'),
+            'дата_сообщения': sent.strftime('%d.%m.%Y %H:%M'),
+            'начало_симптомов': None if recovery_only else symptom_onset(question, sent.date()),
             'сообщение': ' '.join(question.split())[:400],
             'изменения': {SYSTEMS.get(k, 'Самочувствие'): v for k, v in kinds.items()},
         })

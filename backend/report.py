@@ -263,7 +263,10 @@ def get_or_update_scales_summary_report(profile, *, collected_data=None):
 
     fields = ('brief_summary', 'dynamics_analysis', 'norms_comparison', 'personal_recommendations')
     values = {key: ai_res[key].strip() if isinstance(ai_res.get(key), str) else '' for key in fields}
-    if not all(values.values()):
+    complete = all(values.values())
+    if collected_data.get('chat_events'):
+        _ground_chat_summary(values, collected_data['chat_events'])
+    if not complete:
         # Never cache an outage as a finding of stable health.
         return GeneralHealthReportProfile(profile=profile, **values)
     return GeneralHealthReportProfile.objects.update_or_create(
@@ -271,11 +274,50 @@ def get_or_update_scales_summary_report(profile, *, collected_data=None):
     )[0]
 
 
+_INFECTION = re.compile(r'\b(?:инфекци\w*|орви|орз)\b', re.I)
+_INFECTION_NOTE = 'Инфекция рассматривается только как предположение.'
+_ONSET_CLAIM = re.compile(r'\b(?:начал(?:ся|ась|ись|ось)|появил\w*|возник\w*|дебют\w*|начало|начавш\w*|появлени\w*)\b', re.I)
+_DATE_WORD = re.compile(r'\d{1,2}[./]\d{1,2}|\d{1,2}\s+[а-я]+(?:я|та)\b|вчера|сегодня', re.I)
+
+
+def _ground_chat_summary(values, events):
+    """Keep unsupported model assertions out of the report, including cached sections."""
+    questions = ' '.join(row['сообщение'] for row in events)
+    infection_mentioned = _INFECTION.search(questions) or any(
+        _INFECTION.search(values[key]) for key in ('brief_summary', 'dynamics_analysis')
+    )
+    for key, text in values.items():
+        # The dated timeline below is authoritative. Do not let a generated onset
+        # statement conflict with it or silently assume the time of the message.
+        sentences = re.split(r'(?<=[.!?])\s+', text)
+        values[key] = ' '.join(
+            sentence for sentence in sentences
+            if not (_ONSET_CLAIM.search(sentence) and _DATE_WORD.search(sentence))
+            and not (key in ('brief_summary', 'dynamics_analysis') and _INFECTION.search(sentence))
+        )
+    if infection_mentioned and not re.search(r'исключил|подтвердил|поставил диагноз|отрицательн', questions, re.I):
+        values['brief_summary'] = (values['brief_summary'] + ' ' + _INFECTION_NOTE).strip()
+
+
 def _episode_description(topic, message):
     """Keep a short, symptom-specific overview even if generation is unavailable."""
     text = message.lower().replace('ё', 'е')
-    if topic == 'Дыхательная система':
-        return 'одышка' if re.search(r'задыха|одышк', text) else 'изменения дыхания'
+    if topic in ('Дыхательная система', 'Самочувствие'):
+        symptoms = []
+        for pattern, label in (
+            (r'задыха|одышк', 'одышка'), (r'кашель|кашляю', 'кашель'),
+            (r'насморк', 'насморк'), (r'заложен\w* (?:нос|носа)', 'заложенность носа'),
+            (r'бол\w* (?:в )?горл|горло болит', 'боль в горле'),
+            (r'перш\w* (?:в )?горл', 'першение в горле'),
+            (r'температур\w* (?:до )?\d+(?:[.,]\d+)?', 'температура'),
+        ):
+            found = re.search(pattern, text)
+            if found and not re.search(r'(?:нет|без|не)\s*$', text[:found.start()]):
+                symptoms.append(found.group() if label == 'температура' else label)
+        if symptoms:
+            return ', '.join(symptoms)
+        if topic == 'Дыхательная система':
+            return 'изменения дыхания'
     if topic == 'Сердечно-сосудистая система':
         if re.search(r'дав|сжим', text):
             return 'давление в груди'
@@ -317,9 +359,26 @@ def summary_with_chat(report, events):
         r'не (?:выявлено|отмечено|было).{0,30}изменений|жалоб.{0,20}(?:нет|не было)', re.I,
     )
     if contradiction.search(brief):
-        brief = ''
-    if brief and topics and all(topic in brief.lower() for topic in topics):
+        brief = _INFECTION_NOTE if _INFECTION_NOTE in brief else ''
+    def mentioned(topic):
+        for item in topic.split(', '):
+            if item.startswith('температура '):
+                if item.split()[-1] not in brief:
+                    return False
+            elif item not in brief.lower():
+                return False
+        return True
+
+    if brief and topics and all(mentioned(topic) for topic in topics):
         heading = ''
     if contradiction.search(dynamics):
         dynamics = ''
+    onsets = [row for row in events if row.get('начало_симптомов')]
+    if len(onsets) == 1:
+        event = onsets[0]
+        if sum(any(k not in ('improved', 'resolved') for k in row['изменения'].values()) for row in events) == 1:
+            dynamics = f"По словам пользователя, симптомы начались {event['начало_симптомов']}. {dynamics}".strip()
+        else:
+            dynamics = (f"В сообщении от {event['дата_сообщения']} пользователь указал начало симптомов "
+                        f"— {event['начало_симптомов']}. {dynamics}").strip()
     return ' '.join(filter(None, (heading, brief))), dynamics

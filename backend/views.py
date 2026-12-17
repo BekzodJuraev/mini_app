@@ -30,7 +30,8 @@ from .tranlater import translate_api_response,translate_health_keys_api
 from django.db.models import Avg
 from drf_yasg import openapi
 from config import EMAIL_HOST_USER,LIVEKIT_URL,LIVEKIT_API_KEY,LIVEKIT_API_SECRET
-from .avatar_generator import generate_avatars_for_profile
+from .avatar_generator import avatar_gender, generate_avatars_for_profile
+from .notification_text import localized_title
 import random
 from .livekit_call import generate_livekit_token
 from django import db
@@ -38,13 +39,15 @@ from django.core.mail import send_mail
 from django.core.cache import cache
 from .report import collect_all_user_health_data, get_or_update_scales_summary_report, summary_with_chat
 from .max_bot import verified_max_id
+from .models import MaxLastLogin
 from .consultation_payments import (
     ConsultationPaymentConflict, checkout_consultation, doctor_can_take_consultation, refresh_consultation_payment,
 )
-from .subscription_views import payment_error
-from .yookassa_payments import CheckoutUnavailable, OPEN_STATUSES, PaymentVerificationError
+from .subscription_views import PaymentPlatformSerializer, payment_error
+from .yookassa_payments import CheckoutUnavailable, OPEN_STATUSES, PaymentPlatformConflict, PaymentVerificationError
 from requests import RequestException
 from .serializers import (
+    MaxLoginSerializer,
     SetResetPasswordSer,
     VerifyCodeSerializer,
     ResetPasswordRequestSerializer,
@@ -151,7 +154,7 @@ from django.utils import timezone
 from .tasks import send_pdf_to_messengers_async
 from .main_function import build_user_data_payload
 from rest_framework.views import APIView
-from drf_yasg.utils import no_body, swagger_auto_schema
+from drf_yasg.utils import swagger_auto_schema
 from django.db.models import Exists, OuterRef
 from .report_calories import (
     calculate_monthly_nutrition_stats, calorie_goal_percentage, calorie_goals_by_date,
@@ -708,11 +711,24 @@ class AdminTestsView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+def _notification_language(request, profile):
+    return normalize_pdf_language(
+        request.query_params.get('lang') or request.headers.get('Accept-Language') or profile.notification_language
+    )
+
+
+_NOTIFICATION_LANGUAGE = openapi.Parameter(
+    'Accept-Language', openapi.IN_HEADER, type=openapi.TYPE_STRING, enum=['ru', 'en', 'uz'],
+    description='Язык подписей в колокольчике. Без заголовка используется notification_language профиля.',
+)
+
+
 class NotificationAPIViewSecond(APIView):
     serializer_class = NotificatonSer
     permission_classes = [IsAuthenticated]
     @swagger_auto_schema(
-        responses={status.HTTP_200_OK: NotificatonSer()}
+        manual_parameters=[_NOTIFICATION_LANGUAGE],
+        responses={status.HTTP_200_OK: NotificatonSer(many=True)}
     )
 
     def get(self, request):
@@ -721,18 +737,22 @@ class NotificationAPIViewSecond(APIView):
         today = localtime(now()).date()
         notifications = Notification.objects.filter(profile=profile,created_at=today)
 
-        serializer = self.serializer_class(notifications, many=True)
-        return Response(serializer.data)
+        language = _notification_language(request, profile)
+        serializer = self.serializer_class(notifications, many=True, context={'language': language})
+        return Response(serializer.data, headers={'Content-Language': language, 'Vary': 'Accept-Language'})
 
     @swagger_auto_schema(
+        manual_parameters=[_NOTIFICATION_LANGUAGE],
+        request_body=NotificatonSer,
         responses={status.HTTP_201_CREATED: NotificatonSer()}
     )
     def post(self, request):
         profile = request.user.profile
-        serializer = self.serializer_class(data=request.data)
+        language = _notification_language(request, profile)
+        serializer = self.serializer_class(data=request.data, context={'language': language})
         if serializer.is_valid():
             serializer.save(profile=profile)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+            return Response(serializer.data, status=status.HTTP_201_CREATED, headers={'Content-Language': language})
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 class AdminTestDetailAPIView(APIView):
@@ -852,7 +872,10 @@ class RegisterAPIView(APIView):
     def post(self,request,*args,**kwargs):
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save(user=request.user)
+        with transaction.atomic():
+            serializer.save(user=request.user)
+            if 'max_id' in serializer.validated_data:
+                MaxLastLogin.remember(serializer.validated_data['max_id'], request.auth)
 
         return Response({'message': 'Profile Created'}, status=status.HTTP_201_CREATED)
 
@@ -878,8 +901,11 @@ class RegisterFirstAPIView(APIView):
     def post(self,request,*args,**kwargs):
         serializer = self.serializer_class(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user=serializer.save()
-        token, created = Token.objects.get_or_create(user=user)
+        with transaction.atomic():
+            user = serializer.save()
+            token, _ = Token.objects.get_or_create(user=user)
+            if 'max_id' in serializer.validated_data:
+                MaxLastLogin.remember(serializer.validated_data['max_id'], token)
 
         return Response({'message': 'Registration successful', 'token': token.key}, status=status.HTTP_201_CREATED)
 
@@ -1006,6 +1032,48 @@ class UpdateAdultCredentialsAPIView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+class MaxLoginAPIView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @swagger_auto_schema(
+        security=[], request_body=MaxLoginSerializer,
+        operation_summary='Восстановить последний вход в MAX после перезагрузки',
+        operation_description=(
+            'При запуске в MAX без локального токена передайте window.WebApp.initData. '
+            'Сохраните token как при обычном входе. При profile_completed=false продолжите анкету. '
+            'При 404 покажите обычный вход. После явного выхода автовход отключён до следующего входа с init_data.'
+        ),
+        responses={
+            200: openapi.Response('Действующий токен.', examples={'application/json': {
+                'token': '...', 'profile_completed': True,
+            }}),
+            400: 'Требуется init_data.',
+            401: 'invalid_max_init_data — подпись или срок действия запуска некорректны.',
+            404: 'max_session_not_found — нет действующего входа.',
+            503: 'max_unavailable — MAX не настроен.',
+        },
+    )
+    def post(self, request):
+        serializer = MaxLoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not config.MAX_BOT:
+            return Response({'code': 'max_unavailable'}, status=503)
+        try:
+            max_id = verified_max_id(serializer.validated_data['init_data'], config.MAX_BOT)
+        except (ValueError, KeyError):
+            return Response({'code': 'invalid_max_init_data'}, status=401)
+        session = MaxLastLogin.objects.select_related('token__user__profile').filter(
+            max_id=max_id, token__user__is_active=True, token__user__profile__max_id=max_id,
+        ).first()
+        if not session:
+            return Response({'code': 'max_session_not_found'}, status=404)
+        return Response({
+            'token': session.token_id,
+            'profile_completed': session.token.user.profile.date_birth is not None,
+        }, headers={'Cache-Control': 'no-store'})
+
+
 class LoginAPIView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -1019,6 +1087,7 @@ class LoginAPIView(APIView):
             'адрес доставки. Для привязки MAX передайте исходную строку `window.WebApp.initData` '
             'в поле `init_data`. Бэкенд проверит подпись, сохранит MAX ID и выдаст обычный токен аккаунта. '
             'Один пользователь MAX может входить в несколько аккаунтов MedAvatar по их логину и паролю. '
+            'Последний вход с init_data запоминается для POST /api/login/max. '
             'При входе без этих полей адреса доставки сохраняются.\n\n'
             'Фронт сохраняет `token` и передаёт его в `Authorization: Token <токен>` в следующих запросах.'
         ),
@@ -1040,25 +1109,26 @@ class LoginAPIView(APIView):
         if user is None:
             return Response({'message': 'Пользователь не зарегистрирован'}, status=status.HTTP_401_UNAUTHORIZED)
 
-        max_id = None
-        if 'init_data' in data:
-            if not config.MAX_BOT:
-                return Response({'code': 'max_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-            try:
-                max_id = verified_max_id(data['init_data'], config.MAX_BOT)
-            except (ValueError, KeyError):
-                return Response({'code': 'invalid_max_init_data'}, status=status.HTTP_401_UNAUTHORIZED)
-
         with transaction.atomic():
-            if max_id is not None:
+            max_id = None
+            if 'init_data' in data:
+                if not config.MAX_BOT:
+                    return Response({'code': 'max_unavailable'}, status=503)
                 User.objects.select_for_update().get(pk=user.pk)
+                linked = Profile.objects.filter(username=user).values_list('max_id', flat=True).first()
+                try:
+                    max_id = verified_max_id(data['init_data'], config.MAX_BOT, password_verified_max_id=linked)
+                except (ValueError, KeyError):
+                    return Response({'code': 'invalid_max_init_data'}, status=401)
                 if not Profile.objects.filter(username=user).update(max_id=max_id):
                     Profile.objects.bulk_create([Profile(username=user, max_id=max_id)])
             if data.get('telegram_id'):
                 Profile.objects.filter(username=user).update(telegram_id=data['telegram_id'])
             token, _ = Token.objects.get_or_create(user=user)
+            if max_id is not None:
+                MaxLastLogin.remember(max_id, token)
 
-        return Response({'message': 'Login successful', 'token': token.key}, status=status.HTTP_200_OK)
+        return Response({'message': 'Login successful', 'token': token.key}, headers={'Cache-Control': 'no-store'})
 
 
 
@@ -1145,7 +1215,7 @@ class LogoutAPIView(APIView):
 
     @swagger_auto_schema(
         operation_summary='Выйти из аккаунта',
-        operation_description='Отзывает общий токен аккаунта. Адреса доставки Telegram и MAX сохраняются.',
+        operation_description='Отзывает общий токен аккаунта и сбрасывает автовход MAX для него. Адреса доставки сохраняются.',
         responses={200: 'Выход выполнен.'},
     )
     def post(self, request):
@@ -1157,6 +1227,7 @@ class ProfileAPIView(APIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ProfileSer
     @swagger_auto_schema(
+        manual_parameters=[_NOTIFICATION_LANGUAGE],
         operation_summary='Получить основной профиль и статус подписки',
         operation_description=(
             'Поля `has_subscription` и `subscription_until` показывают состояние подписки текущего аккаунта. '
@@ -1177,8 +1248,8 @@ class ProfileAPIView(APIView):
         profile = get_object_or_404(Profile, username=request.user)
         age = calculate_age(profile.date_birth) if profile.date_birth else None
         profile.age = age
-        serializer = self.serializer_class(profile)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        serializer = self.serializer_class(profile, context={'language': _notification_language(request, profile)})
+        return Response(serializer.data, headers={'Vary': 'Accept-Language'})
 
 class ProfileUpdateAPIView(APIView):
     permission_classes = [IsAuthenticated]
@@ -1193,6 +1264,13 @@ class ProfileUpdateAPIView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+    @swagger_auto_schema(
+        request_body=ProfileUpdateSer,
+        operation_description=(
+            'Можно передать только изменённые поля. При смене языка приложения сохраните '
+            'notification_language (ru, en или uz) для следующих напоминаний в Telegram и MAX.'
+        ),
+    )
     def patch(self,request):
         profile=request.user.profile
         serializer = self.serializer_class(profile,data=request.data,partial=True)
@@ -1784,22 +1862,25 @@ class NotificationAPIView(APIView):
     serializer_class = NotificationSer
 
     @swagger_auto_schema(
+        manual_parameters=[_NOTIFICATION_LANGUAGE],
         responses={status.HTTP_200_OK: NotificationSer(many=True)}
     )
 
-    def get(self,request):
+    def get(self, request):
         profile = request.user.profile
-        cat = Tests.objects.filter(profile=profile).order_by('-id')
-        filter = request.query_params.get('filter')
-
-        if filter:
-            cat=Tests.objects.filter(profile=profile,name__icontains=filter).order_by('-id')
-
-
-
-
-        serializer = self.serializer_class(cat,many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        language = _notification_language(request, profile)
+        notifications = Tests.objects.filter(profile=profile).defer('message').order_by('-id')
+        search = request.query_params.get('filter', '').strip().casefold()
+        if search:
+            # Support both the displayed title and existing clients filtering by the stored name.
+            names = notifications.order_by().values_list('name', flat=True).distinct()
+            matches = [
+                name for name in names
+                if search in name.casefold() or search in localized_title(name, language)[0].casefold()
+            ]
+            notifications = notifications.filter(name__in=matches)
+        serializer = self.serializer_class(notifications, many=True, context={'language': language})
+        return Response(serializer.data, headers={'Content-Language': language, 'Vary': 'Accept-Language'})
 
 
 
@@ -5484,17 +5565,10 @@ class AvatarGenerationAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Проверка 2: Указан ли пол (male / female)
-        if not profile.gender or str(profile.gender).lower() not in [
-            "male",
-            "female",
-        ]:
+        if not avatar_gender(profile.gender):
             return Response(
                 {
-                    "error": (
-                        "Пол пользователя не указан или неверен. Ожидается"
-                        " 'male' или 'female'."
-                    )
+                    "error": "Укажите мужской или женский пол в профиле."
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -7105,7 +7179,13 @@ def generate_combined_user_health_pdf_response(profile, lang: str = "ru"):
         elements.append(paragraph(t('По сообщениям пользователя за последние 30 дней'), section_style))
         for event in events:
             text = event['сообщение']
-            elements.append(paragraph(f"{event['дата']} — «{t(text, fallback=text)}»", body_text_style))
+            line = f"{t('Сообщение')} {event['дата_сообщения']} — «{t(text, fallback=text)}»"
+            if event['начало_симптомов']:
+                onset, _, part = event['начало_симптомов'].partition(' ')
+                when = f'{onset} {t(part)}'.strip()
+                separator = ' ' if text.endswith(('?', '!')) else '. '
+                line += f"{separator}{t('Начало симптомов со слов пользователя')} — {when}."
+            elements.append(paragraph(line, body_text_style))
 
     elements.append(paragraph(t("Сравнение с нормами по возрасту и полу"), section_style))
     elements.append(paragraph(t(report_scales_obj.norms_comparison or "Данные не указаны"), body_text_style))
@@ -8112,7 +8192,8 @@ class ClientPayConsultationAPIView(APIView):
         tags=["Клиент: Онлайн-консультации"],
         operation_summary='Создать счёт ЮKassa за консультацию',
         operation_description=(
-            'После подбора врача отправьте POST с пустым телом и токеном клиента. '
+            'После подбора врача передайте токен клиента и {"platform":"max"} или {"platform":"telegram"}. '
+            'В MAX прочитайте start_param формата consultation_<consultation_id>_<payment_id>. '
             'HTTP 201 означает создание счёта. При next_action=open_payment откройте confirmation_url, '
             'при check_payment проверьте счёт через GET. Только open_chat при is_paid=true и status=active '
             'разрешает перейти в чат.\n\n'
@@ -8121,13 +8202,14 @@ class ClientPayConsultationAPIView(APIView):
             'В тестовом и боевом режимах подходит токен аккаунта, полученный при входе через браузер, Telegram или MAX.'
         ),
         manual_parameters=[CONSULTATION_ID_SWAGGER_PARAM],
-        request_body=no_body,
+        request_body=PaymentPlatformSerializer,
         responses={
             200: openapi.Response('Текущее состояние ранее созданного счёта.', ClientConsultationPaymentResponseSerializer),
             201: openapi.Response('Создан счёт ЮKassa.', ClientConsultationPaymentResponseSerializer),
             401: 'Требуется действующий токен клиента.',
             404: 'Консультация отсутствует или принадлежит другому аккаунту.',
             409: (
+                'payment_platform_conflict — открытый счёт привязан к другой платформе. '
                 '`consultation_unavailable` — консультация недоступна для оплаты. '
                 'При `doctor_replaced: true` покажите нового врача и обновлённую `price`, затем повторите POST '
                 'после согласия клиента. При `doctor_found: false` подходящего врача сейчас нет.'
@@ -8138,6 +8220,8 @@ class ClientPayConsultationAPIView(APIView):
     )
     def post(self, request, consultation_id):
         consultation = self._consultation(request, consultation_id)
+        serializer = PaymentPlatformSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         if consultation.is_paid and consultation.status == 'active':
             return self._response(consultation, consultation.payments.order_by('-created_at').first())
         if consultation.status not in ('waiting_payment', 'payment_processing'):
@@ -8151,10 +8235,10 @@ class ClientPayConsultationAPIView(APIView):
             if replacement is not None:
                 return replacement
         try:
-            payment, created = checkout_consultation(consultation)
+            payment, created = checkout_consultation(consultation, **serializer.validated_data)
         except ConsultationPaymentConflict:
             return Response({'code': 'consultation_unavailable'}, status=status.HTTP_409_CONFLICT)
-        except (CheckoutUnavailable, PaymentVerificationError, RequestException, ValueError) as error:
+        except (CheckoutUnavailable, PaymentPlatformConflict, PaymentVerificationError, RequestException, ValueError) as error:
             return payment_error(error)
         consultation.refresh_from_db()
         return self._response(consultation, payment, created=created)

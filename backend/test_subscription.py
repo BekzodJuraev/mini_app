@@ -174,6 +174,50 @@ class SubscriptionPaymentTests(TestCase):
         self.assertFalse(self.profile_status()['has_subscription'])
         self.assertEqual(self.orders.count(), 1)
 
+    @patch('config.YOOKASSA_RETURN_URL_MAX', 'https://max.ru/test_bot?startapp=payment')
+    def test_max_return_survives_lost_browser_storage_and_conflicting_platform(self, api):
+        Profile.objects.filter(pk=self.profile.pk).update(max_id=1234567)
+        self.previous.status = 'succeeded'
+        self.previous.paid_at = timezone.now()
+        self.previous.save(update_fields=['status', 'paid_at'])
+        previous_end = parse_datetime(self.profile_status()['subscription_until'])
+        api.side_effect = lambda *_args, **kwargs: self.reply(self.provider_payment(
+            kwargs['json']['metadata']['medavatar_payment_id'],
+        ))
+        response = self.client.post(CHECKOUT_URL, {'platform': 'max', 'return_url': 'https://wrong.invalid'}, format='json')
+        self.assertEqual(response.status_code, 201)
+        link = api.call_args.kwargs['json']['confirmation']['return_url']
+        self.assertEqual(link, 'https://max.ru/test_bot?startapp=payment_' + response.data['id'])
+        payment_id = link.split('payment_')[1]
+        api.side_effect = None
+        api.return_value = self.reply(self.provider_payment(payment_id))
+        duplicate = self.client.post(CHECKOUT_URL, {'platform': 'max'}, format='json')
+        self.assertEqual(duplicate.data['id'], payment_id)
+        other_platform = self.client.post(CHECKOUT_URL, {'platform': 'telegram'}, format='json')
+        self.assertEqual(other_platform.status_code, 409)
+        self.assertEqual(other_platform.data['code'], 'payment_platform_conflict')
+        self.assertEqual(self.orders.count(), 1)
+        api.return_value = self.reply(self.provider_payment(payment_id, state='succeeded'))
+        paid = self.client.get(f'/api/subscription/payments/{payment_id}')
+        self.assertTrue(paid.data['has_subscription'])
+        self.assertEqual(parse_datetime(paid.data['subscription_until']), previous_end + timedelta(days=30))
+
+    def test_telegram_on_dual_account_and_invalid_max_configuration(self, api):
+        Profile.objects.filter(pk=self.profile.pk).update(max_id=1234567)
+        self.assertEqual(self.client.post(CHECKOUT_URL, {'platform': 'invalid'}).status_code, 400)
+        for invalid in ('', 'https://t.me/wrong', 'http://max.ru/test_bot'):
+            with patch('config.YOOKASSA_RETURN_URL_MAX', invalid):
+                self.assertEqual(self.client.post(CHECKOUT_URL, {'platform': 'max'}).status_code, 503)
+        api.assert_not_called()
+        api.side_effect = lambda *_args, **kwargs: self.reply(self.provider_payment(
+            kwargs['json']['metadata']['medavatar_payment_id'],
+        ))
+        with patch('config.YOOKASSA_RETURN_URL', 'https://t.me/MedAvatarNew_bot?startapp=payment'):
+            response = self.client.post(CHECKOUT_URL, {'platform': 'telegram'}, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(api.call_args.kwargs['json']['confirmation']['return_url'],
+                         'https://t.me/MedAvatarNew_bot?startapp=payment&payment_id=' + response.data['id'])
+
     def test_webhook_checks_provider_status_and_only_activates_one_period(self, api):
         order = self.create_order(api)
         api.side_effect = None

@@ -8,6 +8,7 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from .models import Calories, Chat, Profile
+from .health_events import symptom_onset
 
 
 AT = datetime(2026, 12, 15, 10, tzinfo=timezone.utc)
@@ -128,6 +129,71 @@ class ReportEventTests(TestCase):
         self.assertIn('Первая запись', page)
         self.assertNotIn('Очень давно', page)
         self.assertNotIn('Будущая запись', page)
+
+    def test_onset_is_relative_to_chat_date_and_infection_is_not_a_diagnosis(self):
+        with patch('django.utils.timezone.now', return_value=AT - timedelta(hours=12)):
+            # Dec 14 UTC, already Dec 15 in Moscow.
+            Chat.objects.bulk_create([Chat(
+                profile=self.profile, question='Со вчерашнего вечера болит горло, кашель, насморк и температура 38,2.',
+            )])
+        self.summary.return_value = {
+            'brief_summary': '15 декабря появились симптомы инфекции верхних дыхательных путей.',
+            'dynamics_analysis': 'Симптомы начались 15.12.2026. Пациент отметил кашель.',
+            'norms_comparison': 'Нет измерений.', 'personal_recommendations': 'Тест.',
+        }
+        page = self.pdf()[1]
+        event = self.summary.call_args.args[0]['сообщения_о_самочувствии_за_30_дней'][0]
+        self.assertEqual(event['дата_сообщения'], '15.12.2026 01:00')
+        self.assertEqual(event['начало_симптомов'], '14.12.2026 вечером')
+        overview = page.split('Анализ динамики здоровья')[0]
+        for text in ('кашель', 'боль в горле', 'насморк', 'температура 38,2', 'только как предположение'):
+            self.assertIn(text, overview)
+        self.assertIn('симптомы начались 14.12.2026 вечером', page)
+        self.assertIn('Сообщение 15.12.2026 01:00', page)
+        self.assertNotIn('начались 15.12', page)
+        self.assertNotIn('симптомы инфекции', page)
+        self.assertEqual(self.pdf()[1], page)
+        self.assertEqual(self.summary.call_count, 1)
+
+    def test_relative_onset_date_rollover_and_explicit_dates(self):
+        sent = AT.replace(month=1, day=1).date()
+        for phrase, expected in (
+            ('Со вчерашнего вечера', '31.12.2025 вечером'),
+            ('С вчерашнего утра', '31.12.2025 утром'),
+            ('Одышка появилась позавчера ночью', '30.12.2025 ночью'),
+            ('С 31 декабря', '31.12.2025'), ('С 31.12.2025', '31.12.2025'),
+            ('Болит живот', None), ('Вчера меня осмотрели', None), ('С 30 февраля', None),
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(symptom_onset(phrase, sent), expected)
+
+    def test_question_after_complaint_and_followup_are_included_even_in_old_rows(self):
+        for stored in (None, {}):
+            with self.subTest(stored=stored):
+                self.profile.chat.all().delete()
+                Chat.objects.bulk_create([
+                    Chat(profile=self.profile, health_events=stored, question=(
+                        'Со вчерашнего вечера болит горло, кашель, насморк и температура 38,2. '
+                        'Может быть, это инфекция?'
+                    )),
+                    Chat(profile=self.profile, question='Меня осмотрели, стало легче, горло уже не болит.'),
+                ])
+                page = self.pdf()[1]
+                self.assertIn('14.12.2026 вечером', page)
+                self.assertIn('стало легче', page)
+                self.assertIn('только как предположение', page)
+                self.assertNotIn('Состояние стабильное', page)
+
+    def test_onset_survives_ai_outage_and_recovery_has_no_invented_onset(self):
+        self.say('Со вчерашнего вечера сильная одышка, задыхаюсь в покое.')
+        self.say('Меня осмотрели, одышка прошла.')
+        self.summary.side_effect = TimeoutError
+        with self.assertLogs('backend.report', level='ERROR'):
+            page = self.pdf()[1]
+        self.assertIn('14.12.2026 вечером', page)
+        self.assertIn('одышка прошла', page)
+        self.assertEqual(page.count('Начало симптомов со слов пользователя'), 1)
+        self.assertNotIn('Инфекция', page)
 
     def test_implicit_improvement_uses_last_topic_and_does_not_inflate_all_scores(self):
         self.say(CHEST)

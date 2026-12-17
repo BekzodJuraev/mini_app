@@ -29,6 +29,7 @@ urlpatterns=[
 
 #Asd
  path('api/login',views.LoginAPIView.as_view(),name='login'),
+ path('api/login/max',views.MaxLoginAPIView.as_view(),name='login-max'),
  path('api/max/webhook', MaxWebhookAPIView.as_view(), name='max-webhook'),
  path('api/subscription/yookassa/checkout', YooKassaCheckoutAPIView.as_view(), name='yookassa-checkout'),
  path('api/subscription/yookassa/webhook', YooKassaWebhookAPIView.as_view(), name='yookassa-webhook'),

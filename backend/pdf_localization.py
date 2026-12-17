@@ -62,6 +62,12 @@ LABELS = {
     'Сводка состояния здоровья на основе всех шкал': ('Summary of all health indicators', 'Barcha salomatlik ko‘rsatkichlari xulosasi'),
     'Краткий отчет по здоровью': ('Health overview', 'Salomatlik haqida qisqacha hisobot'),
     'Анализ динамики здоровья': ('Changes in health indicators', 'Salomatlik ko‘rsatkichlari dinamikasi'),
+    'Сообщение': ('Message', 'Xabar'),
+    'Начало симптомов со слов пользователя': ('Symptom onset reported by the user', 'Foydalanuvchi bildirgan simptomlar boshlanishi'),
+    'утром': ('in the morning', 'ertalab'),
+    'днём': ('in the afternoon', 'kunduzi'),
+    'вечером': ('in the evening', 'kechqurun'),
+    'ночью': ('at night', 'tunda'),
     'По сообщениям пользователя за последние 30 дней': (
         'As reported by the user over the last 30 days', 'Foydalanuvchining oxirgi 30 kundagi xabarlari',
     ),

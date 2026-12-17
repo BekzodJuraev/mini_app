@@ -18,7 +18,7 @@ MAX_INIT_DATA_LIFETIME_SECONDS = 3600
 MAX_CA = str(Path(__file__).with_name('certs') / 'russian_trusted_root_ca.pem')
 
 
-def verified_max_id(init_data, bot_token):
+def verified_max_id(init_data, bot_token, *, password_verified_max_id=None):
     pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True, errors='strict', max_num_fields=32)
     fields = dict(pairs)
     if len(pairs) != len(fields):
@@ -30,13 +30,16 @@ def verified_max_id(init_data, bot_token):
     if not hmac.compare_digest(expected_hash.encode(), provided_hash.encode()):
         raise ValueError('Invalid MAX launch data signature.')
 
-    age = int(timezone.now().timestamp()) - int(fields['auth_date'])
-    if not -60 <= age <= MAX_INIT_DATA_LIFETIME_SECONDS:
-        raise ValueError('Expired MAX launch data.')
     user_data = json.loads(fields['user'])
     max_id = user_data.get('id') if isinstance(user_data, dict) else None
     if type(max_id) is not int or not 0 < max_id < 2**63:
         raise ValueError('Invalid MAX user ID.')
+    # A running WebApp keeps its original auth_date across logout. Only a successful
+    # password check for this existing binding may reuse an older signed launch.
+    auth_date = int(fields['auth_date'])
+    age = int(timezone.now().timestamp()) - auth_date
+    if auth_date <= 0 or age < -60 or (age > MAX_INIT_DATA_LIFETIME_SECONDS and max_id != password_verified_max_id):
+        raise ValueError('Expired MAX launch data.')
     return max_id
 
 

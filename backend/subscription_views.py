@@ -14,14 +14,21 @@ from rest_framework.views import APIView
 from .consultation_payments import refresh_consultation_payment
 from .models import ConsultationPayment, Profile, SubscriptionPayment
 from .yookassa_payments import (
-    CheckoutUnavailable, OPEN_STATUSES, ORDER_METADATA_KEY, PaymentVerificationError, checkout, refresh_payment,
+    CheckoutUnavailable, OPEN_STATUSES, ORDER_METADATA_KEY, PaymentPlatformConflict, PaymentVerificationError, checkout, refresh_payment,
 )
 
 
 logger = logging.getLogger(__name__)
 
 
-class SubscriptionCheckoutSerializer(serializers.Serializer):
+class PaymentPlatformSerializer(serializers.Serializer):
+    platform = serializers.ChoiceField(
+        choices=['max', 'telegram', 'web'], required=False,
+        help_text='Передайте max из MAX и telegram из Telegram. По умолчанию используется YOOKASSA_RETURN_URL.',
+    )
+
+
+class SubscriptionCheckoutSerializer(PaymentPlatformSerializer):
     trial_only = serializers.BooleanField(
         required=False, default=False,
         help_text='Передайте true при подтверждении бесплатного периода. Повтор запроса вернёт тот же результат.',
@@ -42,6 +49,8 @@ class SubscriptionPaymentSerializer(serializers.ModelSerializer):
 
 
 def payment_error(error):
+    if isinstance(error, PaymentPlatformConflict):
+        return Response({'code': 'payment_platform_conflict'}, status=status.HTTP_409_CONFLICT)
     if isinstance(error, CheckoutUnavailable):
         return Response({'code': 'payment_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     response = getattr(error, 'response', None)
@@ -59,7 +68,9 @@ class YooKassaCheckoutAPIView(APIView):
             'При trial_available=true в профиле покажите «Первые 3 месяца бесплатно». По подтверждению '
             'отправьте {"trial_only": true}. Первый период активируется без списания, статус succeeded, '
             'is_trial=true, ссылка пустая. Обновите профиль.\n\n'
-            'Кнопка «Продлить подписку» открывает тот же экран. Для оплаты отправьте пустой POST. '
+            'Для продления из MAX передайте {"platform":"max"}, из Telegram {"platform":"telegram"}. '
+            'В MAX после возврата прочитайте window.WebApp.initDataUnsafe.start_param в формате payment_<UUID>. '
+            'Откройте экран подписки и проверьте статус по UUID до показа подтверждения. '
             'При первом оформлении пустой POST также активирует бесплатный период. '
             'Оплаченные дни добавляются к действующему сроку или отсчитываются от оплаты после истечения.\n\n'
             'Сохраните `id` из ответа как `payment_id` и откройте `confirmation_url`, если она заполнена. '
@@ -70,7 +81,7 @@ class YooKassaCheckoutAPIView(APIView):
         responses={
             200: openapi.Response('Найден ранее созданный платёж. В ответе его текущий статус.', SubscriptionPaymentSerializer),
             201: openapi.Response('Активирован бесплатный период или создан счёт.', SubscriptionPaymentSerializer),
-            409: 'trial_unavailable — у аккаунта уже есть история платной подписки.',
+            409: 'trial_unavailable — уже была подписка. payment_platform_conflict — открыт счёт другой платформы.',
             401: 'Требуется действующий токен аккаунта.',
             404: 'Профиль аккаунта не найден.',
             502: '`payment_provider_error` — ошибка запроса или проверки ответа ЮKassa.',
@@ -82,8 +93,8 @@ class YooKassaCheckoutAPIView(APIView):
         serializer = SubscriptionCheckoutSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            payment, created = checkout(profile, trial_only=serializer.validated_data['trial_only'])
-        except (CheckoutUnavailable, PaymentVerificationError, requests.RequestException, ValueError) as error:
+            payment, created = checkout(profile, **serializer.validated_data)
+        except (CheckoutUnavailable, PaymentPlatformConflict, PaymentVerificationError, requests.RequestException, ValueError) as error:
             return payment_error(error)
         if payment is None:
             return Response({'code': 'trial_unavailable'}, status=status.HTTP_409_CONFLICT)

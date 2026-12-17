@@ -22,6 +22,7 @@ class DoctorProfileAdmin(admin.ModelAdmin):
     list_display = (
         "full_name",
         "telegram_id",
+        "id_platform",
         "specialization",
         "cabinet_status_display",
         "balance_display",
@@ -45,6 +46,7 @@ class DoctorProfileAdmin(admin.ModelAdmin):
         if obj is None:
             return (
                 "telegram_id",
+                "id_platform",
                 "full_name",
                 "photo",
                 "specialization",
@@ -59,6 +61,7 @@ class DoctorProfileAdmin(admin.ModelAdmin):
         # При ПРОСМОТРЕ/РЕДАКТИРОВАНИИ выводим все твои поля + статус кабинета
         return (
             "telegram_id",
+            "id_platform",
             "full_name",
             "photo",
             "specialization",

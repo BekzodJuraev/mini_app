@@ -7,7 +7,7 @@ import config
 from .models import Consultation, ConsultationMessage, ConsultationPayment, DoctorProfile
 from .yookassa_payments import (
     CREATE_RETRY_WINDOW, OPEN_STATUSES, CheckoutUnavailable, PaymentVerificationError, apply_verified_state,
-    checkout_return_url, create_remote_order, fetch_remote_payment, finalize_authorization, verify_remote_order,
+    check_return_platform, checkout_return_url, create_remote_order, fetch_remote_payment, finalize_authorization, verify_remote_order,
 )
 
 
@@ -93,8 +93,8 @@ def refresh_consultation_payment(order, provider_id=None):
     return _sync_payment(order, fetch_remote_payment(order, provider_id))
 
 
-def checkout_consultation(consultation):
-    return_url = checkout_return_url()
+def checkout_consultation(consultation, *, platform=None):
+    return_url = checkout_return_url(platform)
     with transaction.atomic():
         consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
         if consultation.status not in ('waiting_payment', 'payment_processing') or consultation.is_paid:
@@ -118,7 +118,11 @@ def checkout_consultation(consultation):
             )
 
     if order.provider_payment_id:
-        return refresh_consultation_payment(order), created
+        payment = refresh_consultation_payment(order)
+        if not payment.authorization_action:
+            check_return_platform(payment, return_url)
+        return payment, created
+    check_return_platform(order, return_url)
     if order.shop_id != config.YOOKASSA_SHOP_ID or order.test_mode != config.YOOKASSA_TEST_MODE:
         raise CheckoutUnavailable
     remote = create_remote_order(order, 'Онлайн-консультация MedAvatar', consultation_id=consultation.pk)

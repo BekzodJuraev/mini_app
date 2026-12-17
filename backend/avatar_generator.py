@@ -33,12 +33,19 @@ def is_system_avatar(filename: str) -> bool:
     return fn.endswith("-old.png") or fn.startswith("image-")
 
 
-def generate_avatars_for_profile(profile, request=None):
-    if not profile.photo or not profile.gender:
-        return False
+def avatar_gender(value):
+    """Resolve both child and adult profile values to a template folder."""
+    gender = str(value or "").strip().casefold()
+    if gender in {"male", "boy", "мужчина", "мальчик", "мужской", "муж", "м"}:
+        return "male"
+    if gender in {"female", "girl", "женщина", "девочка", "женский", "жен", "ж"}:
+        return "female"
+    return None
 
-    gender_folder = str(profile.gender).lower()
-    if gender_folder not in ["male", "female"]:
+
+def generate_avatars_for_profile(profile, request=None):
+    gender_folder = avatar_gender(profile.gender)
+    if not profile.photo or not gender_folder:
         return False
 
     user_photo_path = profile.photo.path

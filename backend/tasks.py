@@ -8,6 +8,7 @@ from django.utils import timezone
 import config
 from . import max_bot
 from .models import Check_Drugs, Notification_drugs, Profile
+from .notification_text import reminder_text
 from .profile_time import get_profile_timezone
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,7 @@ def _send_to_messengers(recipients, send_telegram, send_max):
             logger.warning('%s delivery failed (%s, status %s)', channel, type(error).__name__, getattr(response, 'status_code', None))
 
 
-def send_user_notification(user_id, message_text, *, profile_id=None):
+def send_user_notification(user_id, message_text=None, *, profile_id=None, reminder=None, **values):
     profiles = Profile.objects.filter(username__is_active=True)
     if profile_id is not None:
         profile = profiles.filter(pk=profile_id).first()
@@ -40,63 +41,44 @@ def send_user_notification(user_id, message_text, *, profile_id=None):
         recipients = _profile_recipients(profile)
     elif user_id:
         # Pre-deployment jobs carry only the original Telegram recipient.
-        if not profiles.filter(telegram_id=user_id).exists():
+        profile = profiles.filter(telegram_id=user_id).only('notification_language').first()
+        if profile is None:
             return
         recipients = user_id, None
     else:
         return
 
+    if reminder:
+        message_text = reminder_text(reminder, profile.notification_language, **values)
     _send_to_messengers(
         recipients,
         lambda recipient: bot.send_message(chat_id=recipient, text=message_text, parse_mode='Markdown'),
         lambda recipient: max_bot.send_message(recipient, message_text),
     )
 
-# --- КАТЕГОРИЯ: ПИТАНИЕ ---
 
 def send_morning_food_reminder(user_id=None, *, profile_id=None):
-    text = (
-        "📸 *Сегодня нет записей о питании*\n\n"
-        "Добавьте фото еды, чтобы корректно рассчитать дневную норму."
-    )
-    send_user_notification(user_id, text, profile_id=profile_id)
+    send_user_notification(user_id, profile_id=profile_id, reminder='food')
+
 
 def send_calorie_limit_warning(user_id=None, *, profile_id=None):
-    text = (
-        "⚠️ *Превышение дневной нормы калорий*\n\n"
-        "Сегодня вы превысили рекомендуемую норму."
-    )
-    send_user_notification(user_id, text, profile_id=profile_id)
+    send_user_notification(user_id, profile_id=profile_id, reminder='calories')
 
-
-# --- КАТЕГОРИЯ: ПРИВЫЧКИ ---
 
 def send_habit_confirmation(user_id=None, *, profile_id=None):
-    text = (
-        "🔔 *Подтвердите выполнение привычки*\n\n"
-        "Отметьте привычку как выполненную."
-    )
-    send_user_notification(user_id, text, profile_id=profile_id)
+    send_user_notification(user_id, profile_id=profile_id, reminder='habit')
+
 
 def send_habit_not_finished_warning(user_id=None, *, profile_id=None):
-    text = (
-        "⚠️ *Привычка не выполнена*\n\n"
-        "Сегодня привычка не была отмечена."
-    )
-    send_user_notification(user_id, text, profile_id=profile_id)
+    send_user_notification(user_id, profile_id=profile_id, reminder='missed_habit')
 
-
-# --- КАТЕГОРИЯ: ЛЕКАРСТВА ---
 
 def send_medication_reminder(user_id, category, name, day, time_day, method, *, profile_id=None, **kwargs):
-    text = (
-        f"💊 *Напоминание о приёме лекарства:*\n\n"
-        f"*Категория:* {category}\n"
-        f"*Название:* {name}\n"
-        f"*Курс:* {day} дней,{time_day} раза в день\n"
-        f"*Способ приёма:* {method}"
+    send_user_notification(
+        user_id, profile_id=profile_id, reminder='medication',
+        category=category, name=name, day=day, time_day=time_day, method=method,
     )
-    send_user_notification(user_id, text, profile_id=profile_id)
+
 
 def send_missed_medication_warning(user_id=None, notif_id=None, **kwargs):
     notification = Notification_drugs.objects.select_related('drugs__profile').filter(pk=notif_id).first()
@@ -106,22 +88,12 @@ def send_missed_medication_warning(user_id=None, notif_id=None, **kwargs):
     taken = Check_Drugs.objects.filter(notification=notification, date=today, is_taken=True).exists()
 
     if not taken:
-        text = (
-            f"⚠️ *Вы пропустили приём лекарства*\n\n"
-            f"Сегодня лекарство  не было отмечено как принято."
-        )
-        send_user_notification(user_id, text, profile_id=notification.drugs.profile_id)
+        send_user_notification(user_id, profile_id=notification.drugs.profile_id, reminder='missed_medication')
 
 
 def send_health_reminder(user_id=None, *, profile_id=None):
-    """Напоминание об измерении давления по макету"""
-    text = (
-        "🩺 *Пора измерить давление*\n"
-        "Сделайте замер давления и\n"
-        "внести данные в приложение.\n\n"
+    send_user_notification(user_id, profile_id=profile_id, reminder='pressure')
 
-    )
-    send_user_notification(user_id, text, profile_id=profile_id)
 
 def send_female_health_reminder(user_id, title, description, *, profile_id=None, **kwargs):
     """Напоминание по женскому календарю (по макету)"""
