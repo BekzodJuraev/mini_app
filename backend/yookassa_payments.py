@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 import config
+from . import max_bot
 from .models import Profile, SubscriptionPayment
 from .profile_time import get_profile_timezone
 
@@ -21,6 +22,10 @@ CREATE_RETRY_WINDOW = timedelta(hours=23)
 
 
 class CheckoutUnavailable(Exception):
+    pass
+
+
+class MaxReturnUnavailable(CheckoutUnavailable):
     pass
 
 
@@ -58,14 +63,23 @@ def _https_url(value):
 def checkout_return_url(platform=None):
     if not _merchant_configured():
         raise CheckoutUnavailable
+    if platform == 'max':
+        value = config.YOOKASSA_RETURN_URL_MAX
+        try:
+            if not value:
+                username, _ = max_bot.bot_identity()
+                value = f'https://max.ru/{username}?startapp=payment'
+            url = _https_url(value)
+            if url.hostname != 'max.ru' or not url.path.strip('/'):
+                raise MaxReturnUnavailable
+        except (requests.RequestException, ValueError) as error:
+            raise MaxReturnUnavailable from error
+        return value
     try:
-        value = config.YOOKASSA_RETURN_URL_MAX if platform == 'max' else config.YOOKASSA_RETURN_URL
-        url = _https_url(value)
-        if platform == 'max' and (url.hostname != 'max.ru' or not url.path.strip('/')):
-            raise CheckoutUnavailable
+        _https_url(config.YOOKASSA_RETURN_URL)
     except ValueError as error:
         raise CheckoutUnavailable from error
-    return value
+    return config.YOOKASSA_RETURN_URL
 
 
 def _checkout_terms(platform):

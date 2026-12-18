@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 from .consultation_payments import refresh_consultation_payment
 from .models import ConsultationPayment, Profile, SubscriptionPayment
 from .yookassa_payments import (
-    CheckoutUnavailable, OPEN_STATUSES, ORDER_METADATA_KEY, PaymentPlatformConflict, PaymentVerificationError, checkout, refresh_payment,
+    CheckoutUnavailable, MaxReturnUnavailable, OPEN_STATUSES, ORDER_METADATA_KEY, PaymentPlatformConflict, PaymentVerificationError, checkout, refresh_payment,
 )
 
 
@@ -50,12 +50,27 @@ class SubscriptionPaymentSerializer(serializers.ModelSerializer):
 
 def payment_error(error):
     if isinstance(error, PaymentPlatformConflict):
-        return Response({'code': 'payment_platform_conflict'}, status=status.HTTP_409_CONFLICT)
+        return Response({
+            'code': 'payment_platform_conflict',
+            'message': 'Счёт уже открыт на другой платформе. Завершите оплату там или дождитесь отмены счёта.',
+        }, status=status.HTTP_409_CONFLICT)
+    if isinstance(error, MaxReturnUnavailable):
+        logger.warning('MAX checkout unavailable: check YOOKASSA_RETURN_URL_MAX and MAX_BOT')
+        return Response({
+            'code': 'payment_unavailable', 'reason': 'max_return_unavailable',
+            'message': 'Не удалось определить адрес возврата в MAX. Попробуйте позже или обратитесь в поддержку.',
+        }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     if isinstance(error, CheckoutUnavailable):
-        return Response({'code': 'payment_unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        logger.warning('YooKassa checkout unavailable (%s)', type(error).__name__)
+        return Response({
+            'code': 'payment_unavailable', 'message': 'Оплата через ЮKassa временно недоступна. Попробуйте позже.',
+        }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     response = getattr(error, 'response', None)
     logger.warning('YooKassa request failed (%s, HTTP %s)', type(error).__name__, getattr(response, 'status_code', None))
-    return Response({'code': 'payment_provider_error'}, status=status.HTTP_502_BAD_GATEWAY)
+    return Response({
+        'code': 'payment_provider_error',
+        'message': 'ЮKassa не подтвердила статус платежа. Проверьте его повторно перед новой оплатой.',
+    }, status=status.HTTP_502_BAD_GATEWAY)
 
 
 class YooKassaCheckoutAPIView(APIView):

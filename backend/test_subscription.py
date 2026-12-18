@@ -202,6 +202,7 @@ class SubscriptionPaymentTests(TestCase):
         self.assertTrue(paid.data['has_subscription'])
         self.assertEqual(parse_datetime(paid.data['subscription_until']), previous_end + timedelta(days=30))
 
+    @patch('config.MAX_BOT', '')
     def test_telegram_on_dual_account_and_invalid_max_configuration(self, api):
         Profile.objects.filter(pk=self.profile.pk).update(max_id=1234567)
         self.assertEqual(self.client.post(CHECKOUT_URL, {'platform': 'invalid'}).status_code, 400)

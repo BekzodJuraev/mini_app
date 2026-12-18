@@ -32,7 +32,13 @@ def start_event(update):
         recipient = message.get('recipient', {})
         if not isinstance(recipient, dict) or recipient.get('chat_type', 'dialog') != 'dialog':
             return None
-        if not isinstance(body, dict) or str(body.get('text')).split(maxsplit=1)[:1] != ['/start']:
+        if not isinstance(body, dict) or not isinstance(body.get('text'), str):
+            return None
+        parts = body['text'].strip().split(maxsplit=1)
+        if not parts:
+            return None
+        command, at, username = parts[0].casefold().partition('@')
+        if command != '/start' or (at and username != max_bot.bot_identity()[0].casefold()):
             return None
         user = message.get('sender')
         event_id = body.get('mid') or update.get('timestamp')
@@ -58,8 +64,13 @@ class MaxWebhookAPIView(APIView):
             return Response(status=503)
         secret = request.headers.get('X-Max-Bot-Api-Secret', '')
         if not hmac.compare_digest(secret.encode(), max_bot.webhook_secret().encode()):
+            logger.warning('MAX webhook rejected: missing or invalid secret')
             return Response(status=403)
-        event = start_event(request.data)
+        try:
+            event = start_event(request.data)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning('MAX command lookup failed (%s)', type(exc).__name__)
+            return Response(status=502)
         if event:
             user_id, key = event
             if key and not cache.add(key, True, timeout=3600):
@@ -69,6 +80,8 @@ class MaxWebhookAPIView(APIView):
             except (requests.RequestException, ValueError) as exc:
                 if key:
                     cache.delete(key)
-                logger.warning('MAX welcome failed (%s)', type(exc).__name__)
+                logger.warning('MAX welcome failed (%s, HTTP %s)', type(exc).__name__,
+                               getattr(getattr(exc, 'response', None), 'status_code', None))
                 return Response(status=502)
+            logger.info('MAX welcome sent for %s', request.data.get('update_type'))
         return Response(status=200)

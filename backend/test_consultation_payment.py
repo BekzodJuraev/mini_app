@@ -94,6 +94,64 @@ class ConsultationPaymentTests(TestCase):
                          f'https://max.ru/test_bot?startapp=consultation_{self.consultation.pk}_{response.data["payment_id"]}')
         self.assertEqual(response.data['next_action'], 'open_payment')
 
+    @patch('config.YOOKASSA_RETURN_URL_MAX', '')
+    @patch('backend.max_bot.bot_identity', return_value=('app_bot', 555))
+    def test_max_uses_current_bot_for_500_ruble_checkout_without_configured_return(self, identity, api):
+        Consultation.objects.filter(pk=self.consultation.pk).update(price_for_client=500)
+        api.side_effect = lambda *_args, **kwargs: self.reply(
+            kwargs['json']['metadata']['medavatar_payment_id'], amount={'value': '500.00', 'currency': 'RUB'},
+        )
+        result = self.client.post(self.url, {'platform': 'max'}, format='json')
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(result.data['next_action'], 'open_payment')
+        self.assertTrue(result.data['confirmation_url'])
+        data = api.call_args.kwargs['json']
+        self.assertEqual(data['amount']['value'], '500.00')
+        self.assertFalse(data['capture'])
+        self.assertEqual(data['confirmation']['return_url'],
+                         f'https://max.ru/app_bot?startapp=consultation_{self.consultation.pk}_{result.data["payment_id"]}')
+
+    @patch('config.YOOKASSA_RETURN_URL_MAX', '')
+    @patch('backend.max_bot.bot_identity', side_effect=requests.Timeout)
+    def test_no_max_address_does_not_send_user_to_telegram(self, identity, api):
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            result = self.client.post(self.url, {'platform': 'max'}, format='json')
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.data['reason'], 'max_return_unavailable')
+        self.assertIn('MAX', result.data['message'])
+        api.assert_not_called()
+        self.assertFalse(ConsultationPayment.objects.exists())
+
+    @patch('config.YOOKASSA_RETURN_URL_MAX', 'https://max.ru/app_bot')
+    def test_expired_checkout_replaced_on_explicit_click_only(self, api):
+        old = self.open_checkout(api)
+        new_id = uuid4()
+        def provider(method, url, **kwargs):
+            if method == 'GET':
+                return self.reply(old.pk, 'canceled', cancellation_details={'reason': 'expired_on_confirmation'})
+            return self.reply(kwargs['json']['metadata']['medavatar_payment_id'], id=str(new_id))
+        api.reset_mock()
+        api.side_effect = provider
+        result = self.client.post(self.url, {'platform': 'max'}, format='json')
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(result.data['next_action'], 'open_payment')
+        self.assertNotEqual(result.data['payment_id'], str(old.pk))
+        self.assertFalse(result.data['is_paid'])
+        self.assertEqual([call.args[0] for call in api.call_args_list], ['GET', 'POST'])
+        old.refresh_from_db()
+        self.assertEqual(old.status, 'canceled')
+        self.assertEqual(ConsultationPayment.objects.filter(status='pending').count(), 1)
+
+    def test_get_expired_order_does_not_create_a_new_payment(self, api):
+        old = self.open_checkout(api)
+        api.reset_mock()
+        api.side_effect = None
+        api.return_value = self.reply(old.pk, 'canceled', cancellation_details={'reason': 'expired_on_confirmation'})
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'pay')
+        api.assert_called_once()
+        self.assertEqual(api.call_args.args[0], 'GET')
+        self.assertEqual(ConsultationPayment.objects.count(), 1)
+
     def test_resume_after_network_timeout_reuses_order_and_stays_out_of_chat(self, api):
         self.assertEqual(self.client.get(self.chat).data['next_action'], 'pay')
         api.side_effect = requests.ReadTimeout

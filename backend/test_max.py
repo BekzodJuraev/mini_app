@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
@@ -333,8 +334,24 @@ class MessengerNotificationTests(TestCase):
 
 @patch('config.MAX_BOT', BOT_TOKEN)
 class MaxBotClientTests(SimpleTestCase):
+    @patch('backend.max_bot.requests.get')
+    def test_bot_identity_cached_per_token(self, get):
+        token = 'identity-only-test-token'
+        key = 'max-bot-identity:' + hashlib.sha256(token.encode()).hexdigest()
+        cache.delete(key)
+        self.addCleanup(cache.delete, key)
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {'username': 'app_bot', 'user_id': 99, 'is_bot': True}
+        with patch('config.MAX_BOT', token):
+            self.assertEqual(max_bot.bot_identity(), ('app_bot', 99))
+            self.assertEqual(max_bot.bot_identity(), ('app_bot', 99))
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[0], max_bot.MAX_API_URL + '/me')
+        self.assertFalse(get.call_args.kwargs['allow_redirects'])
+
+    @patch('backend.max_bot.bot_identity', return_value=('app_bot', 99))
     @patch('backend.max_bot.requests.post')
-    def test_register_webhook_and_receive_start(self, post):
+    def test_register_webhook_and_receive_start(self, post, identity):
         post.return_value.status_code = 200
         post.return_value.json.return_value = {'success': True}
         call_command('setup_max_webhook', 'https://backend.example.com/', stdout=Mock())
@@ -357,19 +374,46 @@ class MaxBotClientTests(SimpleTestCase):
         button = body['attachments'][0]['payload']['buttons'][0][0]
         self.assertEqual(button['type'], 'open_app')
         self.assertEqual(button['text'], 'Открыть Web App')
-        for command in ('/start', '/start payload', '/starter', 'привет'):
+        self.assertEqual(button['web_app'], 'app_bot')
+        self.assertEqual(button['contact_id'], 99)
+        valid = ('/start', '/start payload', '/start@app_bot', '  /Start@APP_BOT payload')
+        for command in (*valid, '/start@other_bot', '/starter', 'привет'):
             post.reset_mock()
             event = {'update_type': 'message_created', 'message': {
                 'body': {'text': command, 'mid': command}, 'sender': {'user_id': 446},
                 'recipient': {'chat_type': 'dialog'},
             }}
             self.assertEqual(client.post(url, event, format='json').status_code, 200)
-            if command in ('/start', '/start payload'):
+            if command in valid:
                 post.assert_called_once()
                 self.assertEqual(post.call_args.kwargs['params'], {'user_id': 446})
                 self.assertEqual(post.call_args.kwargs['json'], body)
             else:
                 post.assert_not_called()
+
+    @patch('backend.max_bot.bot_identity', return_value=('app_bot', 99))
+    @patch('backend.max_bot.requests.post')
+    def test_rejected_keyboard_replaced_with_plain_link_once(self, post, identity):
+        post.side_effect = [Mock(status_code=400), Mock(status_code=200)]
+        client = APIClient()
+        client.credentials(HTTP_X_MAX_BOT_API_SECRET=max_bot.webhook_secret())
+        event = {'update_type': 'bot_started', 'user': {'user_id': 453}, 'timestamp': 12345}
+        with self.assertLogs('backend.max_bot', level='WARNING'):
+            for _ in range(2):
+                self.assertEqual(client.post('/api/max/webhook', event, format='json').status_code, 200)
+        self.assertEqual(post.call_count, 2)
+        self.assertNotIn('attachments', post.call_args.kwargs['json'])
+        self.assertIn('https://max.ru/app_bot?startapp=start', post.call_args.kwargs['json']['text'])
+        self.assertEqual(post.call_args.kwargs['params'], {'user_id': 453})
+
+    @patch('backend.max_bot.bot_identity', side_effect=ValueError)
+    @patch('backend.max_bot.requests.post')
+    def test_start_still_delivers_text_when_bot_info_unavailable(self, post, identity):
+        post.return_value.status_code = 200
+        with self.assertLogs('backend.max_bot', level='WARNING'):
+            max_bot.send_welcome(123)
+        self.assertIn('Добро пожаловать', post.call_args.kwargs['json']['text'])
+        self.assertNotIn('attachments', post.call_args.kwargs['json'])
 
     @patch('backend.max_bot.requests.post')
     def test_sends_message_to_max_user_id_using_bot_token(self, post):

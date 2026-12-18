@@ -93,8 +93,7 @@ def refresh_consultation_payment(order, provider_id=None):
     return _sync_payment(order, fetch_remote_payment(order, provider_id))
 
 
-def checkout_consultation(consultation, *, platform=None):
-    return_url = checkout_return_url(platform)
+def _get_checkout_order(consultation, return_url):
     with transaction.atomic():
         consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
         if consultation.status not in ('waiting_payment', 'payment_processing') or consultation.is_paid:
@@ -116,13 +115,28 @@ def checkout_consultation(consultation, *, platform=None):
                 consultation=consultation, shop_id=config.YOOKASSA_SHOP_ID, test_mode=config.YOOKASSA_TEST_MODE,
                 amount=Decimal(consultation.price_for_client), return_url=return_url,
             )
+        return order, created
 
+
+def checkout_consultation(consultation, *, platform=None):
+    return_url = checkout_return_url(platform)
+    order, created = _get_checkout_order(consultation, return_url)
     if order.provider_payment_id:
-        payment = refresh_consultation_payment(order)
-        if not payment.authorization_action:
-            check_return_platform(payment, return_url)
-        return payment, created
-    check_return_platform(order, return_url)
+        remote = fetch_remote_payment(order)
+        order = _sync_payment(order, remote)
+        # Only an explicit Pay click can replace a verified, expired checkout.
+        # Re-lock the consultation and reuse any new order created by a concurrent click.
+        if (
+            order.status == ConsultationPayment.Status.CANCELED and not order.authorization_action
+            and (remote.get('cancellation_details') or {}).get('reason') == 'expired_on_confirmation'
+        ):
+            order, created = _get_checkout_order(consultation, return_url)
+            if order.provider_payment_id:
+                order = refresh_consultation_payment(order)
+    if not order.authorization_action:
+        check_return_platform(order, return_url)
+    if order.provider_payment_id:
+        return order, created
     if order.shop_id != config.YOOKASSA_SHOP_ID or order.test_mode != config.YOOKASSA_TEST_MODE:
         raise CheckoutUnavailable
     remote = create_remote_order(order, 'Онлайн-консультация MedAvatar', consultation_id=consultation.pk)

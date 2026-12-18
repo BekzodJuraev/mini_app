@@ -8225,7 +8225,10 @@ class ClientPayConsultationAPIView(APIView):
         if consultation.is_paid and consultation.status == 'active':
             return self._response(consultation, consultation.payments.order_by('-created_at').first())
         if consultation.status not in ('waiting_payment', 'payment_processing'):
-            return Response({'code': 'consultation_unavailable'}, status=status.HTTP_409_CONFLICT)
+            return Response({
+                'code': 'consultation_unavailable', 'next_action': 'new_consultation',
+                'message': 'Эта консультация уже закрыта. Создайте новую заявку.',
+            }, status=status.HTTP_409_CONFLICT)
         if (
             consultation.status == 'waiting_payment'
             and not consultation.payments.filter(status__in=OPEN_STATUSES).exists()
@@ -8237,7 +8240,13 @@ class ClientPayConsultationAPIView(APIView):
         try:
             payment, created = checkout_consultation(consultation, **serializer.validated_data)
         except ConsultationPaymentConflict:
-            return Response({'code': 'consultation_unavailable'}, status=status.HTTP_409_CONFLICT)
+            consultation.refresh_from_db()
+            if consultation.is_paid and consultation.status == 'active':
+                return self._response(consultation, consultation.payments.order_by('-created_at').first())
+            return Response({
+                'code': 'consultation_unavailable',
+                'message': 'Статус консультации изменился. Обновите данные перед оплатой.',
+            }, status=status.HTTP_409_CONFLICT)
         except (CheckoutUnavailable, PaymentPlatformConflict, PaymentVerificationError, RequestException, ValueError) as error:
             return payment_error(error)
         consultation.refresh_from_db()
