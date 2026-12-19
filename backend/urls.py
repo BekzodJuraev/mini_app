@@ -2,6 +2,7 @@ from django.urls import path,include
 from . import views
 from .subscription_views import SubscriptionPaymentStatusAPIView, YooKassaCheckoutAPIView, YooKassaWebhookAPIView
 from .max_webhook import MaxWebhookAPIView
+from .payout_views import DoctorWithdrawalAPIView, DoctorWithdrawalDetailAPIView, PayoutWebhookAPIView
 urlpatterns=[
  path('api/register/first',views.RegisterFirstAPIView.as_view(),name='register1'),
  path('api/register/second',views.RegisterAPIView.as_view(),name='register'),
@@ -114,8 +115,9 @@ urlpatterns=[
  path('api/doctor/chat/<int:consultation_id>',views.DoctorConsultationChatAPIView.as_view()),
  path('api/doctor/offercall/<int:consultation_id>',views.DoctorOfferCallAPIView.as_view()),
  path('api/doctor/competechat/<int:consultation_id>', views.DoctorCompleteConsultationAPIView.as_view()),
- path('api/doctor/withdraw', views.DoctorWithdrawalAPIView.as_view()),
- path('api/doctor/withdraw/<int:withdrawal_id>', views.DoctorWithdrawalDetailAPIView.as_view()),
+ path('api/doctor/withdraw', DoctorWithdrawalAPIView.as_view()),
+ path('api/doctor/withdraw/<int:withdrawal_id>', DoctorWithdrawalDetailAPIView.as_view()),
+ path('api/doctor/withdraw/webhook', PayoutWebhookAPIView.as_view()),
 
  #client
  path('api/client/consultations/create', views.ClientCreateAndMatchConsultationAPIView.as_view()),

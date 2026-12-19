@@ -1496,6 +1496,7 @@ class DoctorCabinetSerializer(serializers.ModelSerializer):
     doctor_payout = serializers.IntegerField(read_only=True)
     consultation_history = serializers.SerializerMethodField()
     reviews_count = serializers.SerializerMethodField()
+    available_balance = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = DoctorProfile
@@ -1511,6 +1512,8 @@ class DoctorCabinetSerializer(serializers.ModelSerializer):
             'experience_display',
             'rating',
             'balance',
+            'reserved_balance',
+            'available_balance',
             'reviews_count',
             'total_earned',
             'short_description',
@@ -1533,6 +1536,12 @@ class DoctorProfileUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = DoctorProfile
         fields = ['short_description', 'consultation_price']
+
+    def update(self, instance, validated_data):
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save(update_fields=list(validated_data))
+        return instance
 
 
 class DoctorOnlineToggleSerializer(serializers.Serializer):
@@ -1644,96 +1653,62 @@ class CompleteConsultationSerializer(serializers.Serializer):
         help_text="Требуется ли очная встреча с врачом? (True/False)"
     )
 class DoctorWithdrawCreateSerializer(serializers.Serializer):
-    """
-    Экран 'Вывод средств': форма создания заявки на вывод.
-    """
-    amount = serializers.IntegerField(
-        min_value=1,
-        required=True,
-        help_text="Сумма вывода (₽)"
-    )
-    card_number = serializers.CharField(
-        max_length=30,
-        required=True,
-        help_text="Номер банковской карты (16 цифр)"
-    )
-    cardholder_name = serializers.CharField(
-        max_length=255,
-        required=True,
-        help_text="ФИО держателя карты (Получатель)"
+    amount = serializers.IntegerField(min_value=5, max_value=500000, help_text="Сумма в целых рублях")
+    request_id = serializers.UUIDField(help_text="Один UUID на подтверждение. При повторе сохраните тот же UUID.")
+    payout_token = serializers.CharField(
+        max_length=1024, write_only=True, trim_whitespace=False,
+        help_text="payout_token из success_callback виджета выплат ЮKassa. Номер карты передавать нельзя.",
     )
 
-    def validate_card_number(self, value):
-        digits = "".join(ch for ch in value if ch.isdigit())
-        if len(digits) < 12 or len(digits) > 19:
-            raise serializers.ValidationError("Введите корректный номер банковской карты (16 цифр).")
-        return digits
+    def validate(self, attrs):
+        if set(self.initial_data) - set(self.fields):
+            raise serializers.ValidationError("Передайте только amount, request_id и payout_token.")
+        token = attrs['payout_token']
+        if not token.isascii() or not token.isprintable() or ' ' in token or not any(c.isalpha() for c in token):
+            raise serializers.ValidationError({'payout_token': 'Нужен токен виджета ЮKassa.'})
+        return attrs
 
 
 class DoctorWithdrawalListSerializer(serializers.ModelSerializer):
-    """
-    Экран 'История вывода средств' (список операций: **** 4242 | - 10 100 ₽ | дата).
-    """
     short_masked_card = serializers.CharField(read_only=True)
     amount_display = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
-    date_display = serializers.SerializerMethodField()
+    date_display = serializers.DateTimeField(source='created_at', format='%d.%m.%Y', read_only=True)
 
     class Meta:
         model = DoctorWithdrawal
         fields = [
-            'id',
-            'short_masked_card',
-            'amount',
-            'amount_display',
-            'status',
-            'status_display',
-            'date_display',
+            'id', 'request_id', 'short_masked_card', 'amount', 'amount_display', 'status',
+            'status_display', 'date_display', 'created_at', 'finished_at', 'failure_reason', 'test_mode',
         ]
 
     def get_amount_display(self, obj):
-        # Формат как на макете: "- 10 100 ₽"
-        formatted_num = f"{obj.amount:,}".replace(",", " ")
-        return f"- {formatted_num} ₽"
-
-    def get_date_display(self, obj):
-        return obj.created_at.strftime('%d.%m.%Y') if obj.created_at else ""
+        prefix = '- ' if obj.status == 'approved' else ''
+        return prefix + f'{obj.amount:,} ₽'.replace(',', ' ')
 
 
-class DoctorWithdrawalDetailSerializer(serializers.ModelSerializer):
-    """
-    Экран 'Детали транзакции':
-    - Получатель (cardholder_name)
-    - Номер банковской карты (full_masked_card + полный card_number)
-    - Сумма вывода (amount / amount_display)
-    - Статус операции (Одобрено / В обработке / Отклонено)
-    - Дата операции (ДД.ММ.ГГГГ)
-    """
+class DoctorWithdrawalDetailSerializer(DoctorWithdrawalListSerializer):
     full_masked_card = serializers.CharField(read_only=True)
-    amount_display = serializers.SerializerMethodField()
-    status_display = serializers.CharField(source='get_status_display', read_only=True)
-    date_display = serializers.SerializerMethodField()
 
-    class Meta:
-        model = DoctorWithdrawal
-        fields = [
-            'id',
-            'cardholder_name',
-            'card_number',
-            'full_masked_card',
-            'amount',
-            'amount_display',
-            'status',
-            'status_display',
-            'date_display',
-        ]
+    class Meta(DoctorWithdrawalListSerializer.Meta):
+        fields = DoctorWithdrawalListSerializer.Meta.fields + ['full_masked_card', 'payout_id']
 
-    def get_amount_display(self, obj):
-        formatted_num = f"{obj.amount:,}".replace(",", " ")
-        return f"{formatted_num} ₽"
 
-    def get_date_display(self, obj):
-        return obj.created_at.strftime('%d.%m.%Y') if obj.created_at else ""
+class DoctorWithdrawalHistorySerializer(serializers.Serializer):
+    available_balance = serializers.IntegerField()
+    balance = serializers.IntegerField()
+    reserved_balance = serializers.IntegerField()
+    account_id = serializers.CharField(allow_null=True)
+    test_mode = serializers.BooleanField()
+    withdrawals = DoctorWithdrawalListSerializer(many=True)
+
+
+class DoctorWithdrawalResultSerializer(serializers.Serializer):
+    available_balance = serializers.IntegerField()
+    balance = serializers.IntegerField()
+    reserved_balance = serializers.IntegerField()
+    transaction = DoctorWithdrawalDetailSerializer()
+    message = serializers.CharField()
 
 
 class ClientCreateConsultationSerializer(serializers.Serializer):
@@ -1770,6 +1745,9 @@ class ClientPayConsultationSerializer(serializers.Serializer):
 
 
 class ClientConsultationPaymentResponseSerializer(serializers.Serializer):
+    payment_expires_at = serializers.DateTimeField(allow_null=True, help_text='Срок оплаты в ISO 8601.')
+    payment_remaining_seconds = serializers.IntegerField(help_text='Остаток из 600 секунд до конца оплаты.')
+    payment_expired = serializers.BooleanField(help_text='При true удалите старую ссылку и предложите новую заявку.')
     message = serializers.CharField()
     next_action = serializers.ChoiceField(choices=['pay', 'open_payment', 'check_payment', 'open_chat', 'new_consultation'])
     is_chat_active = serializers.BooleanField()

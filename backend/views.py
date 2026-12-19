@@ -42,6 +42,7 @@ from .max_bot import verified_max_id
 from .models import MaxLastLogin
 from .consultation_payments import (
     ConsultationPaymentConflict, checkout_consultation, doctor_can_take_consultation, refresh_consultation_payment,
+    check_consultation_deadline, payment_clock, PAYMENT_ERRORS,
 )
 from .subscription_views import PaymentPlatformSerializer, payment_error
 from .yookassa_payments import CheckoutUnavailable, OPEN_STATUSES, PaymentPlatformConflict, PaymentVerificationError
@@ -7376,7 +7377,7 @@ class DownloadHealthScalesSummaryPDFAPIView(APIView):
     permission_classes = [IsAuthenticated]
     def get(self, request):
         return generate_combined_user_health_pdf_response(request.user.profile, lang=_get_request_lang(request))
-from .models import DoctorProfile, Consultation, ConsultationMessage,DoctorWithdrawal
+from .models import DoctorProfile, Consultation, ConsultationMessage
 from .serializers import (
     DoctorCabinetSerializer,
     DoctorProfileUpdateSerializer,
@@ -7384,9 +7385,6 @@ from .serializers import (
     DoctorConsultationQueueSerializer,
     ConsultationMessageSerializer,
     CompleteConsultationSerializer,
-    DoctorWithdrawCreateSerializer,
-    DoctorWithdrawalListSerializer,
-    DoctorWithdrawalDetailSerializer,
     ClientCreateConsultationSerializer,
     ClientConsultationPaymentResponseSerializer,
     ClientCallResponseSerializer,
@@ -7556,7 +7554,7 @@ class DoctorConsultationsListAPIView(APIView):
             )
 
         qs = Consultation.objects.filter(doctor=doctor).select_related('client').prefetch_related('messages')
-        active_qs = qs.filter(status='active')
+        active_qs = qs.filter(status='active', is_paid=True)
         completed_qs = qs.filter(status='completed')
 
         return Response({
@@ -7593,6 +7591,9 @@ class DoctorConsultationChatAPIView(APIView):
             )
 
         consultation = get_object_or_404(Consultation, id=consultation_id, doctor=doctor)
+        blocked = _payment_deadline_response(consultation)
+        if blocked is not None:
+            return blocked
         if consultation.status in ('waiting_payment', 'payment_processing') or (
             consultation.status == 'active' and not consultation.is_paid
         ):
@@ -7650,7 +7651,7 @@ class DoctorConsultationChatAPIView(APIView):
 
         consultation = get_object_or_404(Consultation, id=consultation_id, doctor=doctor)
 
-        if consultation.status != 'active':
+        if consultation.status != 'active' or not consultation.is_paid:
             return Response(
                 {"error": "Сессия завершена или еще не оплачена. Отправка сообщений заблокирована."},
                 status=status.HTTP_400_BAD_REQUEST
@@ -7701,7 +7702,7 @@ class DoctorOfferCallAPIView(APIView):
             )
 
         consultation = get_object_or_404(Consultation, id=consultation_id, doctor=doctor)
-        if consultation.status != 'active':
+        if consultation.status != 'active' or not consultation.is_paid:
             return Response(
                 {"error": "Консультация не активна."},
                 status=status.HTTP_400_BAD_REQUEST
@@ -7790,18 +7791,25 @@ class DoctorCompleteConsultationAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        consultation.doctor_conclusion = final_conclusion
-        if file_obj:
-            consultation.conclusion_file = file_obj
-        consultation.needs_in_person_visit = v_data.get('needs_in_person_visit', False)
-        consultation.status = 'completed'
-        consultation.completed_at = timezone.now()
-        consultation.save()
-
-        earning = consultation.doctor_earning or doctor.doctor_payout
-        doctor.balance += earning
-        doctor.total_earned += earning
-        doctor.save(update_fields=['balance', 'total_earned'])
+        with transaction.atomic():
+            # Credit only once, without overwriting a concurrent payout or another credit.
+            updated = Consultation.objects.filter(
+                pk=consultation.pk, doctor=doctor, status='active', is_paid=True,
+            ).update(
+                doctor_conclusion=final_conclusion, needs_in_person_visit=v_data.get('needs_in_person_visit', False),
+                status='completed', completed_at=timezone.now(),
+            )
+            if not updated:
+                return Response({'error': 'Нет активной оплаченной консультации.'}, status=409)
+            consultation.refresh_from_db()
+            if file_obj:
+                consultation.conclusion_file = file_obj
+                consultation.save(update_fields=['conclusion_file'])
+            earning = consultation.doctor_earning
+            DoctorProfile.objects.filter(pk=doctor.pk).update(
+                balance=F('balance') + earning, total_earned=F('total_earned') + earning,
+            )
+            doctor.refresh_from_db()
 
         return Response({
             "message": "Сессия успешно завершена, результат отправлен пациенту.",
@@ -7815,118 +7823,6 @@ class DoctorCompleteConsultationAPIView(APIView):
 
 
 
-class DoctorWithdrawalAPIView(APIView):
-    """
-    GET: Получить доступный баланс врача и список 'История вывода средств'.
-    POST: Оформить вывод средств (Сумма вывода, Номер карты, ФИО держателя карты).
-    """
-    permission_classes = [AllowAny]
-
-    @swagger_auto_schema(
-        tags=["Врач: Вывод средств"],
-        operation_summary="Получить доступный баланс и историю вывода средств",
-        operation_description=(
-            "Возвращает `available_balance` врача (для плашки 'Доступный баланс') "
-            "и список всех операций по выводу средств (`withdrawals`: маска карты **** 4242, сумма, дата)."
-        ),
-        manual_parameters=DOCTOR_SWAGGER_PARAMS,
-        responses={status.HTTP_200_OK: DoctorWithdrawalListSerializer(many=True)}
-    )
-    def get(self, request):
-        doctor = get_current_doctor(request)
-        if not doctor:
-            return Response(
-                {"error": "Врач с таким telegram_id не найден или профиль отключен."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        withdrawals = doctor.withdrawals.all()
-        return Response({
-            "available_balance": doctor.balance,
-            "withdrawals": DoctorWithdrawalListSerializer(withdrawals, many=True).data
-        }, status=status.HTTP_200_OK)
-
-    @swagger_auto_schema(
-        tags=["Врач: Вывод средств"],
-        operation_summary="Вывести средства на банковскую карту (тестовый режим)",
-        operation_description=(
-            "Принимает `amount` (Сумма вывода), `card_number` (Номер карты) и `cardholder_name` (ФИО держателя карты). "
-            "Проверяет достаточность средств на балансе, списывает сумму и создаёт транзакцию в истории со статусом 'Одобрено'."
-        ),
-        manual_parameters=DOCTOR_SWAGGER_PARAMS,
-        request_body=DoctorWithdrawCreateSerializer,
-        responses={status.HTTP_201_CREATED: DoctorWithdrawalDetailSerializer()}
-    )
-    def post(self, request):
-        doctor = get_current_doctor(request)
-        if not doctor:
-            return Response(
-                {"error": "Врач с таким telegram_id не найден или профиль отключен."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        serializer = DoctorWithdrawCreateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        amount = serializer.validated_data['amount']
-        card_number = serializer.validated_data['card_number']
-        cardholder_name = serializer.validated_data['cardholder_name'].strip()
-
-        if doctor.balance <= 0 or amount > doctor.balance:
-            return Response(
-                {"error": f"Недостаточно средств на балансе. Доступный баланс: {doctor.balance} ₽"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        with transaction.atomic():
-            doctor.balance -= amount
-            doctor.save(update_fields=['balance'])
-
-            withdrawal = DoctorWithdrawal.objects.create(
-                doctor=doctor,
-                amount=amount,
-                card_number=card_number,
-                cardholder_name=cardholder_name,
-                status='approved'
-            )
-
-        return Response({
-            "message": "Средства успешно выведены.",
-            "available_balance": doctor.balance,
-            "transaction": DoctorWithdrawalDetailSerializer(withdrawal).data
-        }, status=status.HTTP_201_CREATED)
-
-
-class DoctorWithdrawalDetailAPIView(APIView):
-    """
-    GET: Экран 'Детали транзакции' (подробная информация о конкретной операции вывода средств).
-    """
-    permission_classes = [AllowAny]
-
-    @swagger_auto_schema(
-        tags=["Врач: Вывод средств"],
-        operation_summary="Получить детали конкретной транзакции вывода средств",
-        operation_description=(
-            "Возвращает подробную информацию об операции: Получатель (`cardholder_name`), "
-            "Номер банковской карты (`full_masked_card`), Сумма вывода (`amount_display`), "
-            "Статус операции (`status_display`: Одобрено / В обработке / Отклонено) и Дата операции (`date_display`)."
-        ),
-        manual_parameters=DOCTOR_SWAGGER_PARAMS,
-        responses={status.HTTP_200_OK: DoctorWithdrawalDetailSerializer()}
-    )
-    def get(self, request, withdrawal_id):
-        doctor = get_current_doctor(request)
-        if not doctor:
-            return Response(
-                {"error": "Врач с таким telegram_id не найден или профиль отключен."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        withdrawal = get_object_or_404(DoctorWithdrawal, id=withdrawal_id, doctor=doctor)
-        return Response(
-            DoctorWithdrawalDetailSerializer(withdrawal).data,
-            status=status.HTTP_200_OK
-        )
 
 #CLIENT
 class ClientCreateAndMatchConsultationAPIView(APIView):
@@ -7946,6 +7842,8 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
             "Принимает описание проблемы (`complaint`) и необязательный файл (`file_attachment`). "
             "ИИ анализирует жалобу, профиль клиента и подбирает подходящего врача среди врачей со статусом Online.\n\n"
             "- Если врач найден, сохраните `consultation_id` и откройте экран оплаты (next_action=pay). "
+            "На оплату даётся 10 минут. Покажите таймер payment_remaining_seconds, "
+            "при достижении нуля проверьте GET /api/client/consultations/{consultation_id}/pay. "
             "При нажатии «Оплатить» вызовите POST /api/client/consultations/{consultation_id}/pay.\n"
             "- Если подходящего врача онлайн нет: возвращает `doctor_found: false` и текст для экрана 'Врач не найден'."
         ),
@@ -8021,6 +7919,7 @@ class ClientCreateAndMatchConsultationAPIView(APIView):
             "status": consultation.status,
             "is_paid": False,
             "next_action": "pay",
+            **payment_clock(consultation),
             "duration_minutes": consultation.duration_minutes,
             "duration_display": f"{consultation.duration_minutes} мин",
             "price": consultation.price_for_client,
@@ -8110,7 +8009,9 @@ CONSULTATION_ID_SWAGGER_PARAM = openapi.Parameter(
 def consultation_payment_data(consultation, payment):
     state = payment.status if payment else None
     link = payment.confirmation_url if state == 'pending' else ''
-    if consultation.is_paid and consultation.status == 'active':
+    if consultation.payment_expired:
+        action, message = 'new_consultation', 'Время оплаты истекло. Создайте новую заявку.'
+    elif consultation.is_paid and consultation.status == 'active':
         action, message = 'open_chat', 'Оплата прошла успешно. Чат со специалистом открыт.'
     elif consultation.status in ('completed', 'cancelled') or state == 'refunded':
         action, message = 'new_consultation', 'Консультация закрыта. Можно создать новую заявку.'
@@ -8122,6 +8023,8 @@ def consultation_payment_data(consultation, payment):
         action = 'pay'
         message = 'Оплата отменена. Можно повторить.' if state == 'canceled' else 'Ожидается оплата.'
     return {
+        **payment_clock(consultation),
+        **({'code': 'consultation_expired'} if consultation.payment_expired else {}),
         'message': message, 'next_action': action, 'is_chat_active': action == 'open_chat',
         'consultation_id': consultation.pk, 'status': consultation.status, 'is_paid': consultation.is_paid,
         'doctor': {'id': consultation.doctor_id, 'full_name': consultation.doctor.full_name,
@@ -8134,6 +8037,19 @@ def consultation_payment_data(consultation, payment):
     }
 
 
+def _payment_deadline_response(consultation, *, status_code=409):
+    if not consultation.payment_expired and not consultation.payment_time_up():
+        return None
+    try:
+        check_consultation_deadline(consultation)
+    except PAYMENT_ERRORS as error:
+        return payment_error(error)
+    if consultation.payment_expired or consultation.status == 'payment_processing':
+        payment = consultation.payments.order_by('-created_at').first()
+        return Response(consultation_payment_data(consultation, payment), status=status_code)
+    return None
+
+
 class ClientPayConsultationAPIView(APIView):
     """Create a YooKassa checkout and return the verified consultation payment status."""
 
@@ -8143,6 +8059,8 @@ class ClientPayConsultationAPIView(APIView):
         return get_object_or_404(Consultation.objects.select_related('doctor'), pk=consultation_id, client__username=request.user)
 
     def _response(self, consultation, payment=None, *, created=False):
+        if self.request.method == 'POST' and consultation.payment_expired:
+            return Response(consultation_payment_data(consultation, payment), status=409)
         return Response(consultation_payment_data(consultation, payment), status=201 if created else 200)
 
     def _replace_doctor(self, request, consultation):
@@ -8155,6 +8073,8 @@ class ClientPayConsultationAPIView(APIView):
             current = Consultation.objects.select_for_update().get(pk=consultation.pk)
             if current.status != 'waiting_payment' or current.payments.filter(status__in=OPEN_STATUSES).exists():
                 return None
+            if current.payment_time_up():
+                return _payment_deadline_response(current)
             if current.doctor_id != consultation.doctor_id:
                 replacement = current.doctor
             elif replacement:
@@ -8174,6 +8094,7 @@ class ClientPayConsultationAPIView(APIView):
                 }, status=status.HTTP_409_CONFLICT)
         return Response({
             'doctor_found': True, 'doctor_replaced': True,
+            **payment_clock(current),
             'next_action': 'pay', 'is_paid': False,
             'title': 'Выбранный врач недоступен',
             'message': 'Мы подобрали для вас другого свободного специалиста. Подтвердите оплату.',
@@ -8193,6 +8114,7 @@ class ClientPayConsultationAPIView(APIView):
         operation_summary='Создать счёт ЮKassa за консультацию',
         operation_description=(
             'После подбора врача передайте токен клиента и {"platform":"max"} или {"platform":"telegram"}. '
+            'Заявка действует 10 минут с момента создания. Повторный запрос и замена врача срок не продлевают. '
             'В MAX прочитайте start_param формата consultation_<consultation_id>_<payment_id>. '
             'HTTP 201 означает создание счёта. При next_action=open_payment откройте confirmation_url, '
             'при check_payment проверьте счёт через GET. Только open_chat при is_paid=true и status=active '
@@ -8209,6 +8131,7 @@ class ClientPayConsultationAPIView(APIView):
             401: 'Требуется действующий токен клиента.',
             404: 'Консультация отсутствует или принадлежит другому аккаунту.',
             409: (
+                'consultation_expired — время оплаты истекло, удалите сохранённую заявку и предложите новую. '
                 'payment_platform_conflict — открытый счёт привязан к другой платформе. '
                 '`consultation_unavailable` — консультация недоступна для оплаты. '
                 'При `doctor_replaced: true` покажите нового врача и обновлённую `price`, затем повторите POST '
@@ -8222,6 +8145,9 @@ class ClientPayConsultationAPIView(APIView):
         consultation = self._consultation(request, consultation_id)
         serializer = PaymentPlatformSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        blocked = _payment_deadline_response(consultation)
+        if blocked is not None:
+            return blocked
         if consultation.is_paid and consultation.status == 'active':
             return self._response(consultation, consultation.payments.order_by('-created_at').first())
         if consultation.status not in ('waiting_payment', 'payment_processing'):
@@ -8241,6 +8167,9 @@ class ClientPayConsultationAPIView(APIView):
             payment, created = checkout_consultation(consultation, **serializer.validated_data)
         except ConsultationPaymentConflict:
             consultation.refresh_from_db()
+            blocked = _payment_deadline_response(consultation)
+            if blocked is not None:
+                return blocked
             if consultation.is_paid and consultation.status == 'active':
                 return self._response(consultation, consultation.payments.order_by('-created_at').first())
             return Response({
@@ -8277,6 +8206,10 @@ class ClientPayConsultationAPIView(APIView):
     )
     def get(self, request, consultation_id):
         consultation = self._consultation(request, consultation_id)
+        if consultation.payment_time_up():
+            blocked = _payment_deadline_response(consultation, status_code=200)
+            if blocked is not None:
+                return blocked
         payment = consultation.payments.order_by('-created_at').first()
         if payment and payment.provider_payment_id and payment.status in OPEN_STATUSES:
             try:
@@ -8320,6 +8253,9 @@ class ClientConsultationChatAPIView(APIView):
             id=consultation_id,
             client=profile
         )
+        blocked = _payment_deadline_response(consultation)
+        if blocked is not None:
+            return blocked
         if consultation.status in ('waiting_payment', 'payment_processing', 'cancelled') or (
             consultation.status == 'active' and not consultation.is_paid
         ):
@@ -8392,6 +8328,9 @@ class ClientConsultationChatAPIView(APIView):
         profile = request.user.profile
         consultation = get_object_or_404(Consultation, id=consultation_id, client=profile)
 
+        blocked = _payment_deadline_response(consultation)
+        if blocked is not None:
+            return blocked
         if consultation.status != 'active' or not consultation.is_paid:
             return Response(
                 {"error": "Консультация завершена или еще не оплачена. Отправка сообщений недоступна."},
@@ -8441,8 +8380,8 @@ class ClientCallActionAPIView(APIView):
             client=profile
         )
 
-        if consultation.status != 'active':
-            return Response({"error": "Консультация уже завершена."}, status=status.HTTP_400_BAD_REQUEST)
+        if consultation.status != 'active' or not consultation.is_paid:
+            return Response({"error": "Нет активной оплаченной консультации."}, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = ClientCallResponseSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -8647,8 +8586,8 @@ class DoctorLiveKitTokenAPIView(APIView):
             id=consultation_id,
             doctor=doctor
         )
-        if consultation.status != 'active':
-            return Response({"error": "Консультация уже завершена."}, status=status.HTTP_400_BAD_REQUEST)
+        if consultation.status != 'active' or not consultation.is_paid:
+            return Response({"error": "Нет активной оплаченной консультации."}, status=status.HTTP_400_BAD_REQUEST)
 
         lk_token = generate_livekit_token(
             room_name=consultation.room_name,
@@ -8715,8 +8654,8 @@ class ClientLiveKitTokenAPIView(APIView):
             id=consultation_id,
             client=profile
         )
-        if consultation.status != 'active':
-            return Response({"error": "Консультация уже завершена."}, status=status.HTTP_400_BAD_REQUEST)
+        if consultation.status != 'active' or not consultation.is_paid:
+            return Response({"error": "Нет активной оплаченной консультации."}, status=status.HTTP_400_BAD_REQUEST)
 
         client_parts = [p for p in (profile.lastname, profile.name) if p]
         client_name = " ".join(client_parts) if client_parts else f"Пациент #{profile.id}"

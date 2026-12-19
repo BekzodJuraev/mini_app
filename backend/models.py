@@ -1272,6 +1272,7 @@ class DoctorProfile(models.Model):
         default=0,
         verbose_name="Текущий баланс к выводу (₽)"
     )
+    reserved_balance = models.PositiveIntegerField(default=0, editable=False, verbose_name="В обработке (₽)")
     total_earned = models.PositiveIntegerField(
         default=0,
         verbose_name="Общий заработок за всё время (₽)"
@@ -1286,6 +1287,13 @@ class DoctorProfile(models.Model):
     class Meta:
         verbose_name = "Врач"
         verbose_name_plural = "Врачи"
+        constraints = [
+            models.CheckConstraint(check=models.Q(balance__gte=F('reserved_balance')), name='doctor_reserve_covered'),
+        ]
+
+    @property
+    def available_balance(self):
+        return self.balance - self.reserved_balance
 
     @property
     def experience_years(self) -> int:
@@ -1331,6 +1339,7 @@ class Consultation(models.Model):
     """
     Заявка / сессия онлайн-консультации между Пациентом (Profile) и Врачом (DoctorProfile).
     """
+    PAYMENT_WINDOW = timedelta(minutes=10)
     STATUS_CHOICES = (
         ('waiting_payment', 'Ожидает оплаты'),
         ('payment_processing', 'Подтверждается оплата'),
@@ -1436,7 +1445,9 @@ class Consultation(models.Model):
         verbose_name="Комментарий пациента к оценке"
     )
 
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    payment_expires_at = models.DateTimeField(null=True, editable=False, db_index=True)
+    payment_expired = models.BooleanField(default=False, editable=False)
     completed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
@@ -1447,11 +1458,19 @@ class Consultation(models.Model):
     def save(self, *args, **kwargs):
         if not self.room_name:
             self.room_name = f"consult_{uuid.uuid4().hex[:12]}"
+        if self._state.adding and not self.is_paid and self.payment_expires_at is None:
+            self.payment_expires_at = self.created_at + self.PAYMENT_WINDOW
         if not self.pk and self.doctor:
             self.price_for_client = self.doctor.consultation_price
             self.commission_percent = self.doctor.service_commission_percent
             self.doctor_earning = self.doctor.doctor_payout
         super().save(*args, **kwargs)
+
+    def payment_time_up(self):
+        return bool(
+            not self.is_paid and self.status in ('waiting_payment', 'payment_processing', 'active')
+            and self.payment_expires_at and timezone.now() >= self.payment_expires_at
+        )
 
     @property
     def remaining_seconds(self) -> int:
@@ -1552,12 +1571,21 @@ class DoctorWithdrawal(models.Model):
         verbose_name="Врач"
     )
     amount = models.PositiveIntegerField(verbose_name="Сумма вывода (₽)")
-    card_number = models.CharField(max_length=30, verbose_name="Номер банковской карты")
-    cardholder_name = models.CharField(max_length=255, verbose_name="ФИО держателя карты (Получатель)")
+    # Existing records predate the widget. New payouts keep only the provider's last four digits.
+    card_number = models.CharField(max_length=30, blank=True, editable=False, verbose_name="Окончание номера карты")
+    cardholder_name = models.CharField(max_length=255, blank=True, editable=False, verbose_name="ФИО держателя карты (Получатель)")
+    request_id = models.UUIDField(null=True, editable=False)
+    operation_id = models.UUIDField(null=True, unique=True, editable=False)
+    token_digest = models.CharField(max_length=64, blank=True, editable=False)
+    agent_id = models.CharField(max_length=32, blank=True, editable=False)
+    test_mode = models.BooleanField(null=True, editable=False)
+    payout_id = models.CharField(max_length=64, unique=True, null=True, editable=False)
+    failure_reason = models.CharField(max_length=80, blank=True, editable=False)
+    finished_at = models.DateTimeField(null=True, editable=False)
     status = models.CharField(
         max_length=20,
         choices=STATUS_CHOICES,
-        default='approved',  # Для теста без платежки сразу ставим 'Одобрено'
+        default='processing',
         verbose_name="Статус операции"
     )
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="Дата операции")
@@ -1566,6 +1594,9 @@ class DoctorWithdrawal(models.Model):
         ordering = ['-created_at']
         verbose_name = "Вывод средств врача"
         verbose_name_plural = "История выводов средств врачей"
+        constraints = [
+            models.UniqueConstraint(fields=['doctor', 'request_id'], name='unique_doctor_withdraw_request'),
+        ]
 
     @property
     def clean_digits(self) -> str:
@@ -1577,17 +1608,11 @@ class DoctorWithdrawal(models.Model):
         """Формат для списка 'История вывода средств': '**** 4242'"""
         digits = self.clean_digits
         last4 = digits[-4:] if len(digits) >= 4 else digits
-        return f"**** {last4}"
+        return f"**** {last4}" if last4 else ""
 
     @property
     def full_masked_card(self) -> str:
-        """Формат для экрана 'Детали транзакции': '4276 3800 **** 4242'"""
-        digits = self.clean_digits
-        if len(digits) >= 16:
-            return f"{digits[:4]} {digits[4:8]} **** {digits[-4:]}"
-        elif len(digits) >= 4:
-            return f"0000 0000 **** {digits[-4:]}"
-        return self.card_number
+        return self.short_masked_card
 
     def __str__(self):
         return f"{self.doctor.full_name} — {self.amount} ₽ ({self.get_status_display()})"

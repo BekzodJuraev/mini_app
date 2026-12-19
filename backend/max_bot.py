@@ -22,7 +22,8 @@ MAX_CA = str(Path(__file__).with_name('certs') / 'russian_trusted_root_ca.pem')
 logger = logging.getLogger(__name__)
 
 
-def verified_max_id(init_data, bot_token, *, password_verified_max_id=None):
+def verified_webapp_id(init_data, bot_token, *, password_verified_max_id=None):
+    """Validate signed Telegram/MAX WebApp data using only the selected platform's bot token."""
     pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True, errors='strict', max_num_fields=32)
     fields = dict(pairs)
     if len(pairs) != len(fields):
@@ -45,6 +46,9 @@ def verified_max_id(init_data, bot_token, *, password_verified_max_id=None):
     if auth_date <= 0 or age < -60 or (age > MAX_INIT_DATA_LIFETIME_SECONDS and max_id != password_verified_max_id):
         raise ValueError('Expired MAX launch data.')
     return max_id
+
+
+verified_max_id = verified_webapp_id
 
 
 def _post(path, *, timeout=MAX_API_TIMEOUT, **kwargs):

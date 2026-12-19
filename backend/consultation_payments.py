@@ -1,6 +1,12 @@
+import logging
 from decimal import Decimal
+from math import ceil
 
+import requests
+
+from django.core.cache import cache
 from django.db import transaction
+from django.db.models import Case, Exists, OuterRef, Q, When
 from django.utils import timezone
 
 import config
@@ -11,7 +17,64 @@ from .yookassa_payments import (
 )
 
 
-BUSY_CONSULTATION_STATUSES = ('active', 'payment_processing')
+logger = logging.getLogger(__name__)
+BUSY = Q(status='active', is_paid=True) | Q(status='payment_processing')
+PAYMENT_ERRORS = (CheckoutUnavailable, PaymentVerificationError, requests.RequestException, ValueError)
+
+
+def payment_clock(consultation):
+    deadline = consultation.payment_expires_at
+    remaining = 0
+    if deadline and not consultation.is_paid and consultation.status in ('waiting_payment', 'active'):
+        remaining = max(0, ceil((deadline - timezone.now()).total_seconds()))
+    return {
+        'payment_expires_at': deadline.isoformat() if deadline else None,
+        'payment_remaining_seconds': remaining,
+        'payment_expired': consultation.payment_expired,
+    }
+
+
+def _expire_without_order(query):
+    # Recheck status and open orders in one statement. A lost response to creation
+    # cannot charge the customer: an eventual authorization still needs capture.
+    remote_orders = ConsultationPayment.objects.filter(
+        consultation_id=OuterRef('pk'), status__in=OPEN_STATUSES, provider_payment_id__isnull=False,
+    )
+    return query.filter(
+        ~Exists(remote_orders), is_paid=False, payment_expires_at__lte=timezone.now(),
+        status__in=('waiting_payment', 'active', 'payment_processing'),
+    ).update(status='cancelled', payment_expired=True)
+
+
+def check_consultation_deadline(consultation):
+    """Run on access. Never hold a DB lock while asking the provider."""
+    if not consultation.payment_time_up():
+        return
+    order = consultation.payments.filter(status__in=OPEN_STATUSES, provider_payment_id__isnull=False).first()
+    if order:
+        refresh_consultation_payment(order)
+    else:
+        _expire_without_order(Consultation.objects.filter(pk=consultation.pk))
+    consultation.refresh_from_db()
+
+
+def reconcile_on_search():
+    _expire_without_order(Consultation.objects.all())
+    # Limit external work per search and prioritize an unresolved capture that
+    # actually holds a doctor. A failed lookup must not block unrelated doctors.
+    stale = Consultation.objects.filter(
+        is_paid=False, payment_expires_at__lte=timezone.now(),
+        status__in=('payment_processing', 'waiting_payment', 'active'),
+        doctor__is_online=True, doctor__is_active=True,
+    ).order_by(Case(When(status='payment_processing', then=0), default=1), 'payment_expires_at')
+    for visit in stale[:30]:
+        if not cache.add(f'consultation-recheck:{visit.pk}', True, timeout=30):
+            continue
+        try:
+            check_consultation_deadline(visit)
+        except PAYMENT_ERRORS as exc:
+            logger.warning('Consultation %s awaiting payment verification (%s)', visit.pk, type(exc).__name__)
+        break
 
 
 class ConsultationPaymentConflict(Exception):
@@ -20,7 +83,7 @@ class ConsultationPaymentConflict(Exception):
 
 def doctor_can_take_consultation(doctor, consultation):
     return doctor.is_online and doctor.is_active and not Consultation.objects.filter(
-        doctor=doctor, status__in=BUSY_CONSULTATION_STATUSES,
+        BUSY, doctor=doctor,
     ).exclude(pk=consultation.pk).exists()
 
 
@@ -32,11 +95,21 @@ def _apply_payment(order, remote):
         if order.status == ConsultationPayment.Status.REFUNDED:
             return order, False
         was_open = order.status in OPEN_STATUSES
-        if remote['status'] == 'waiting_for_capture' and was_open:
-            if remote.get('paid') is not True:
-                raise PaymentVerificationError
+        held = was_open and remote['status'] == 'waiting_for_capture'
+        if held and remote.get('paid') is not True:
+            raise PaymentVerificationError
+        if held and not order.authorization_action:
+            doctor = DoctorProfile.objects.select_for_update().get(pk=consultation.doctor_id)
+        # Preserve a capture committed before the deadline, including a retry
+        # after a timeout. A new authorization after the deadline is canceled.
+        if was_open and order.authorization_action != 'capture' and consultation.payment_time_up():
+            consultation.status = 'cancelled'
+            consultation.payment_expired = True
+            consultation.save(update_fields=['status', 'payment_expired'])
+        if consultation.payment_expired:
+            confirmation_url = ''
+        if held:
             if not order.authorization_action:
-                doctor = DoctorProfile.objects.select_for_update().get(pk=consultation.doctor_id)
                 if (
                     consultation.status == 'waiting_payment' and not consultation.is_paid
                     and consultation.price_for_client == order.amount and doctor_can_take_consultation(doctor, consultation)
@@ -64,8 +137,9 @@ def _apply_payment(order, remote):
                 )
         elif state == ConsultationPayment.Status.CANCELED and was_open and order.authorization_action == 'capture':
             if consultation.status == 'payment_processing':
-                consultation.status = 'waiting_payment'
-                consultation.save(update_fields=['status'])
+                consultation.payment_expired = consultation.payment_time_up()
+                consultation.status = 'cancelled' if consultation.payment_expired else 'waiting_payment'
+                consultation.save(update_fields=['status', 'payment_expired'])
         elif state == ConsultationPayment.Status.REFUNDED:
             if (
                 consultation.status == 'active' and order.status == ConsultationPayment.Status.SUCCEEDED
@@ -98,6 +172,8 @@ def _get_checkout_order(consultation, return_url):
         consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
         if consultation.status not in ('waiting_payment', 'payment_processing') or consultation.is_paid:
             raise ConsultationPaymentConflict
+        if consultation.status == 'waiting_payment' and consultation.payment_time_up():
+            raise ConsultationPaymentConflict
 
         orders = consultation.payments.filter(status__in=OPEN_STATUSES)
         orders.filter(provider_payment_id__isnull=True, created_at__lte=timezone.now() - CREATE_RETRY_WINDOW).update(
@@ -128,6 +204,7 @@ def checkout_consultation(consultation, *, platform=None):
         # Re-lock the consultation and reuse any new order created by a concurrent click.
         if (
             order.status == ConsultationPayment.Status.CANCELED and not order.authorization_action
+            and not consultation.payment_time_up()
             and (remote.get('cancellation_details') or {}).get('reason') == 'expired_on_confirmation'
         ):
             order, created = _get_checkout_order(consultation, return_url)

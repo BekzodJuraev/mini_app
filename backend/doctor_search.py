@@ -10,6 +10,7 @@ from django.db.models import F, Max
 from rest_framework import status
 from rest_framework.exceptions import APIException
 
+from .consultation_payments import BUSY, reconcile_on_search
 from .models import Consultation, DoctorProfile
 
 
@@ -147,9 +148,8 @@ def match_online_doctor_with_ai(
     Подбирает подходящего СВОБОДНОГО врача Online с учётом жалобы И содержимого PDF.
     Между подходящими свободными врачами распределяет заявки по очереди (Round-Robin).
     """
-    busy_doctor_ids = list(
-        Consultation.objects.filter(status__in=('active', 'payment_processing')).values_list('doctor_id', flat=True)
-    )
+    reconcile_on_search()
+    busy_doctor_ids = list(Consultation.objects.filter(BUSY).values_list('doctor_id', flat=True))
 
     excluded = set(busy_doctor_ids)
     if exclude_doctor_ids:

@@ -7,9 +7,24 @@ import nested_admin
 
 @admin.register(DoctorWithdrawal)
 class DoctorWithdrawalAdmin(admin.ModelAdmin):
-    list_display = ('id', 'doctor', 'amount', 'short_masked_card', 'cardholder_name', 'status', 'created_at')
-    list_filter = ('status', 'created_at')
-    search_fields = ('doctor__full_name', 'cardholder_name', 'card_number')
+    list_display = ('id', 'doctor', 'amount', 'short_masked_card', 'status', 'test_mode', 'created_at')
+    list_filter = ('status', 'test_mode', 'created_at')
+    search_fields = ('doctor__full_name', 'payout_id', 'operation_id')
+    fields = readonly_fields = (
+        'doctor', 'amount', 'short_masked_card', 'status', 'failure_reason', 'test_mode',
+        'operation_id', 'payout_id', 'created_at', 'finished_at',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(Consultation)
 class ConsultationAdmin(admin.ModelAdmin):
     list_display = ('id', 'doctor', 'client', 'status', 'doctor_earning', 'needs_in_person_visit', 'created_at')
@@ -19,6 +34,12 @@ class ConsultationSettingsAdmin(admin.ModelAdmin):
     list_display = ('commission_percent',)
 @admin.register(DoctorProfile)
 class DoctorProfileAdmin(admin.ModelAdmin):
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        # A form loaded before a payout must not restore the old balance.
+        obj.save(update_fields=form.changed_data)
+
     list_display = (
         "full_name",
         "telegram_id",
@@ -90,9 +111,9 @@ class DoctorProfileAdmin(admin.ModelAdmin):
 
     @admin.display(description="Текущий баланс к выводу")
     def balance_display(self, obj):
-        if obj is None or not obj.pk or not obj.balance:
+        if obj is None or not obj.pk or not obj.available_balance:
             return "0 ₽"
-        return f"{obj.balance} ₽"
+        return f"{obj.available_balance} ₽"
 
     @admin.display(description="Рейтинг")
     def rating_display(self, obj):

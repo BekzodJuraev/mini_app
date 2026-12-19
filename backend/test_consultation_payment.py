@@ -1,9 +1,11 @@
+from datetime import timedelta
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import requests
 from django.contrib.auth.models import User
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
@@ -84,6 +86,122 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(response.data['payment_id'], str(order.pk))
         self.assertEqual(api.call_args.args[0], 'GET')
         self.assertEqual(ConsultationPayment.objects.count(), 1)
+
+    def expire(self):
+        Consultation.objects.filter(pk=self.consultation.pk).update(payment_expires_at=timezone.now() - timedelta(seconds=1))
+
+    def assert_expired(self, result, code=409):
+        self.assertEqual(result.status_code, code)
+        self.assertTrue(result.data['payment_expired'])
+        self.assertEqual(result.data['code'], 'consultation_expired')
+        self.assertEqual(result.data['next_action'], 'new_consultation')
+        self.assertEqual(result.data['payment_remaining_seconds'], 0)
+        self.assertEqual(result.data['status'], 'cancelled')
+        self.assertFalse(result.data['confirmation_url'])
+        self.assertFalse(result.data['is_chat_active'])
+
+    def test_exact_deadline_and_reentry_without_any_checkout(self, api):
+        deadline = self.consultation.created_at + timedelta(minutes=10)
+        self.assertEqual(self.consultation.payment_expires_at, deadline)
+        with patch('django.utils.timezone.now', return_value=deadline - timedelta(milliseconds=1)):
+            info = self.client.get(self.url).data
+            self.assertEqual(info['payment_remaining_seconds'], 1)
+            self.assertFalse(info['payment_expired'])
+        with patch('django.utils.timezone.now', return_value=deadline):
+            self.assert_expired(self.client.post(self.url))
+            self.assert_expired(self.client.get(self.url), 200)
+            self.assert_expired(self.client.get(self.chat))
+            self.assert_expired(self.client.post(self.chat, {'text': 'test'}))
+            self.assert_expired(APIClient().get(f'/api/doctor/chat/{self.consultation.pk}?telegram_id=123'))
+        self.assertFalse(ConsultationPayment.objects.exists())
+        api.assert_not_called()
+
+    def test_pending_checkout_expires_without_new_link_and_late_hold_is_canceled(self, api):
+        order = self.open_checkout(api)
+        self.expire()
+        api.reset_mock()
+        api.side_effect = [self.reply(order.pk)]
+        self.assert_expired(self.client.get(self.chat))
+        self.assert_expired(self.client.post(self.url))
+        api.assert_called_once()
+        self.assertEqual(api.call_args.args[0], 'GET')
+        order.refresh_from_db()
+        self.assertFalse(order.confirmation_url)
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'canceled')]
+        self.assertEqual(self.notify('payment.waiting_for_capture').status_code, 200)
+        self.assertTrue(api.call_args.args[1].endswith('/cancel'))
+        self.assert_expired(self.client.get(self.url), 200)
+        self.assertFalse(self.consultation.messages.exists())
+
+    def test_late_webhook_without_any_intervening_api_request_cancels_instead_of_capturing(self, api):
+        order = self.open_checkout(api)
+        self.expire()
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'canceled')]
+        self.assertEqual(self.notify('payment.waiting_for_capture').status_code, 200)
+        self.assertTrue(api.call_args.args[1].endswith('/cancel'))
+        self.assert_expired(self.client.get(self.url), 200)
+
+    def test_slow_invoice_creation_must_not_return_a_link_past_deadline(self, api):
+        def slow_create(*args, **kwargs):
+            self.expire()
+            return self.reply(kwargs['json']['metadata']['medavatar_payment_id'])
+        api.side_effect = slow_create
+        self.assert_expired(self.client.post(self.url))
+        self.assertEqual(ConsultationPayment.objects.count(), 1)
+
+    def test_timeout_before_deadline_then_verified_success_after_deadline(self, api):
+        order = self.open_checkout(api)
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), requests.Timeout()]
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            self.assertEqual(self.notify('payment.waiting_for_capture').status_code, 502)
+        self.expire()
+        api.side_effect = [requests.Timeout()]
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            self.assertEqual(self.client.get(self.url).status_code, 502)
+        self.consultation.refresh_from_db()
+        self.assertEqual(self.consultation.status, 'payment_processing')
+        api.side_effect = [self.reply(order.pk, 'succeeded')]
+        result = self.client.get(self.url)
+        self.assertTrue(result.data['is_paid'])
+        self.assertFalse(result.data['payment_expired'])
+        self.assertEqual(result.data['next_action'], 'open_chat')
+        self.assertEqual(self.client.get(self.chat).status_code, 200)
+        self.assertEqual(self.consultation.messages.count(), 1)
+
+    @patch('backend.doctor_search.openai.ChatCompletion.create')
+    def test_second_patient_can_find_unpaid_doctor_and_search_closes_stale_visit(self, generate, api):
+        generate.return_value = {'choices': [{'message': {'content': '{"suitable_doctor_ids": [%s]}' % self.doctor.pk}}]}
+        patient = User.objects.create(username='second-patient')
+        Profile.objects.bulk_create([Profile(username=patient)])
+        second = APIClient()
+        second.force_authenticate(patient)
+        for expired in (False, True):
+            if expired:
+                self.expire()
+            result = second.post('/api/client/consultations/create', {'complaint': 'Терапевт'}, format='multipart')
+            self.assertEqual(result.status_code, 201)
+            self.assertEqual(result.data['doctor']['id'], self.doctor.pk)
+            self.assertEqual(result.data['payment_remaining_seconds'], 600)
+            self.assertFalse(result.data['payment_expired'])
+            self.consultation.refresh_from_db()
+            self.assertEqual(self.consultation.payment_expired, expired)
+        api.assert_not_called()
+
+    @patch('backend.doctor_search.openai.ChatCompletion.create')
+    def test_search_releases_doctor_after_verified_failed_capture(self, generate, api):
+        from django.core.cache import cache
+        cache.delete(f'consultation-recheck:{self.consultation.pk}')
+        order = self.open_checkout(api)
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), requests.Timeout()]
+        with self.assertLogs('backend.subscription_views', level='WARNING'):
+            self.assertEqual(self.notify('payment.waiting_for_capture').status_code, 502)
+        self.expire()
+        api.side_effect = [self.reply(order.pk, 'canceled')]
+        generate.return_value = {'choices': [{'message': {'content': '{"suitable_doctor_ids": [%s]}' % self.doctor.pk}}]}
+        result = self.client.post('/api/client/consultations/create', {'complaint': 'Терапевт'}, format='multipart')
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(result.data['doctor']['id'], self.doctor.pk)
+        self.assert_expired(self.client.get(self.url), 200)
 
     @patch('config.YOOKASSA_RETURN_URL_MAX', 'https://max.ru/test_bot?startapp=payment')
     def test_max_consultation_return_includes_consultation_and_order(self, api):
@@ -203,6 +321,28 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(self.client.get(self.chat).status_code, 409)
         self.assertEqual(self.client.get(self.url).data['next_action'], 'pay')
 
+    def test_second_patient_paid_first_no_double_booking_or_charge(self, api):
+        order = self.open_checkout(api)
+        patient = User.objects.create(username='already-paid')
+        profile = Profile.objects.bulk_create([Profile(username=patient)])[0]
+        Consultation.objects.create(doctor=self.doctor, client=profile, status='active', is_paid=True)
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'canceled')]
+        self.assertEqual(self.notify('payment.waiting_for_capture').status_code, 200)
+        self.assertTrue(api.call_args.args[1].endswith('/cancel'))
+        self.assertEqual(Consultation.objects.filter(doctor=self.doctor, status='active').count(), 1)
+        self.assertFalse(self.client.get(self.url).data['is_paid'])
+
+    def test_old_active_unpaid_does_not_block_paid_doctor_or_open_a_call(self, api):
+        from .consultation_payments import doctor_can_take_consultation
+        Consultation.objects.filter(pk=self.consultation.pk).update(status='active')
+        candidate = Consultation.objects.create(doctor=self.doctor, client=self.profile,
+                                                status='waiting_payment', is_paid=False)
+        self.assertTrue(doctor_can_take_consultation(self.doctor, candidate))
+        self.assertEqual(self.client.get(self.chat.replace('/chat', '/livekit-token')).status_code, 400)
+        self.expire()
+        self.assert_expired(self.client.get(self.url), 200)
+        api.assert_not_called()
+
     @patch('backend.views.match_online_doctor_with_ai')
     def test_replacement_before_checkout_requires_client_to_accept_new_price(self, match, api):
         DoctorProfile.objects.filter(pk=self.doctor.pk).update(is_online=False)
@@ -215,6 +355,7 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertTrue(response.data['doctor_replaced'])
         self.assertEqual(response.data['price'], 700)
+        self.assertEqual(response.data['payment_expires_at'], self.consultation.payment_expires_at.isoformat())
         self.consultation.refresh_from_db()
         self.assertEqual(self.consultation.doctor, replacement)
         api.assert_not_called()
