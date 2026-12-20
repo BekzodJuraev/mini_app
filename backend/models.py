@@ -1505,6 +1505,36 @@ class Consultation(models.Model):
     def __str__(self):
         return f"Консультация #{self.id}: {self.doctor.full_name} — {self.client.name}"
 
+class ConsultationCall(models.Model):
+    """One audio call attempt. The consultation clock runs independently."""
+    consultation = models.ForeignKey(Consultation, on_delete=models.CASCADE, related_name='calls')
+    offered_at = models.DateTimeField(default=timezone.now)
+    accepted_at = models.DateTimeField(null=True)
+    started_at = models.DateTimeField(null=True)
+    ended_at = models.DateTimeField(null=True)
+    declined = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['consultation'], condition=models.Q(ended_at__isnull=True),
+                name='one_open_consultation_call',
+            ),
+        ]
+
+    @property
+    def status(self):
+        if self.ended_at:
+            return 'declined' if self.declined else 'ended'
+        return 'accepted' if self.accepted_at else 'offered'
+
+    def duration_seconds(self, now):
+        if not self.started_at:
+            return 0
+        return max(0, int(((self.ended_at or now) - self.started_at).total_seconds()))
+
+
 class ConsultationPayment(YooKassaOrder):
     consultation = models.ForeignKey(Consultation, on_delete=models.CASCADE, related_name='payments')
     authorization_action = models.CharField(

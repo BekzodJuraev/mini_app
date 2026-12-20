@@ -34,6 +34,7 @@ from .avatar_generator import avatar_gender, generate_avatars_for_profile
 from .notification_text import localized_title
 import random
 from .livekit_call import generate_livekit_token
+from .consultation_calls import call_state, change_call, close_consultation_call
 from django import db
 from django.core.mail import send_mail
 from django.core.cache import cache
@@ -7387,12 +7388,22 @@ from .serializers import (
     CompleteConsultationSerializer,
     ClientCreateConsultationSerializer,
     ClientConsultationPaymentResponseSerializer,
-    ClientCallResponseSerializer,
+    ClientCallResponseSerializer, DoctorCallActionSerializer,
     ClientReviewConsultationSerializer,
     ConsultationMessageSerializer,
     DoctorReviewItemSerializer
 )
 from .doctor_search import match_online_doctor_with_ai
+CALL_CLOCK_DOC = (
+    "call_id обозначает одну попытку звонка. Передавайте его при каждом действии. "
+    "После получения аудиодорожки собеседника и включения своего микрофона отправьте connected. "
+    "До этого call_started_at=null и call_duration_seconds=0. Первый end фиксирует call_ended_at. "
+    "Время передаётся в ISO 8601 с часовым поясом. Длительность разговора в секундах "
+    "считается на server_time. remaining_seconds относится ко всей консультации. "
+    "При 409 call_conflict перечитайте чат."
+)
+CALL_CHAT_DOC = CALL_CLOCK_DOC + " В call_history хранится история по call_id, включая текущую попытку."
+
 # Обязательный параметр telegram_id для Swagger
 DOCTOR_SWAGGER_PARAMS = [
     openapi.Parameter(
@@ -7578,6 +7589,7 @@ class DoctorConsultationChatAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Врач: Отдельная панель"],
+        operation_description=CALL_CHAT_DOC,
         operation_summary="Открыть чат консультации (получить сообщения и таймер)",
         manual_parameters=DOCTOR_SWAGGER_PARAMS,
         responses={status.HTTP_200_OK: "Данные чата, таймер 30 минут и список сообщений"}
@@ -7618,8 +7630,7 @@ class DoctorConsultationChatAPIView(APIView):
             "remaining_seconds": consultation.remaining_seconds,
             "remaining_time_display": consultation.remaining_time_display,
             # Статус звонка и комната LiveKit
-            "call_offered": consultation.call_offered,
-            "call_status": consultation.call_status,
+            **call_state(consultation, history=True),
             "room_name": consultation.room_name,
             # Данные участников и первичной жалобы клиента
             "doctor_specialization": doctor.specialization,
@@ -7689,6 +7700,7 @@ class DoctorOfferCallAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Врач: Отдельная панель"],
+        operation_description=CALL_CLOCK_DOC,
         operation_summary="Нажать кнопку 'Предложить звонок' (возвращает LiveKit токен врача)",
         manual_parameters=DOCTOR_SWAGGER_PARAMS,
         responses={status.HTTP_200_OK: "Предложение звонка отправлено + токен LiveKit"}
@@ -7708,18 +7720,7 @@ class DoctorOfferCallAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # Запускаем 30-минутный таймер при первом действии врача
-        consultation.start_timer_if_needed()
-
-        consultation.call_offered = True
-        consultation.call_status = 'offered'
-        consultation.save(update_fields=['call_offered', 'call_status'])
-
-        ConsultationMessage.objects.create(
-            consultation=consultation,
-            sender_role='system',
-            text=f"{doctor.full_name} предлагает вам: Аудио звонок"
-        )
+        clock = change_call(consultation, 'offer')
 
         # Генерируем LiveKit токен для врача
         lk_token = generate_livekit_token(
@@ -7733,8 +7734,7 @@ class DoctorOfferCallAPIView(APIView):
             "room_name": consultation.room_name,
             "livekit_ws_url":LIVEKIT_URL,
             "livekit_token": lk_token,
-            "call_offered": True,
-            "call_status": consultation.call_status,
+            **clock,
             "remaining_seconds": consultation.remaining_seconds,
             "remaining_time_display": consultation.remaining_time_display,
         }, status=status.HTTP_200_OK)
@@ -7802,6 +7802,7 @@ class DoctorCompleteConsultationAPIView(APIView):
             if not updated:
                 return Response({'error': 'Нет активной оплаченной консультации.'}, status=409)
             consultation.refresh_from_db()
+            close_consultation_call(consultation)
             if file_obj:
                 consultation.conclusion_file = file_obj
                 consultation.save(update_fields=['conclusion_file'])
@@ -7819,6 +7820,7 @@ class DoctorCompleteConsultationAPIView(APIView):
             "needs_in_person_visit": consultation.needs_in_person_visit,
             "earned_from_consultation": earning,
             "new_doctor_balance": doctor.balance,
+            **call_state(consultation),
         }, status=status.HTTP_200_OK)
 
 
@@ -8235,6 +8237,7 @@ class ClientConsultationChatAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Клиент: Онлайн-консультации"],
+        operation_description=CALL_CHAT_DOC,
         operation_summary="Открыть чат с врачом (получить сообщения, таймер и статус звонка)",
         manual_parameters=[
             openapi.Parameter(
@@ -8279,7 +8282,8 @@ class ClientConsultationChatAPIView(APIView):
 
         # Плашка входящего звонка (Экран 6: "Иванов Иван предлагает вам: Аудио звонок [Принять] [Отклонить]")
         incoming_call_banner = None
-        if consultation.status == 'active' and consultation.call_status == 'offered':
+        clock = call_state(consultation, history=True)
+        if consultation.status == 'active' and clock['call_offered']:
             incoming_call_banner = {
                 "show_banner": True,
                 "play_ringtone": True,
@@ -8305,8 +8309,7 @@ class ClientConsultationChatAPIView(APIView):
             "remaining_seconds": consultation.remaining_seconds,
             "remaining_time_display": consultation.remaining_time_display,
             # Аудиозвонок
-            "call_offered": consultation.call_offered,
-            "call_status": consultation.call_status,
+            **clock,
             "incoming_call_banner": incoming_call_banner,
             "room_name": consultation.room_name,
             # Сообщения
@@ -8368,7 +8371,8 @@ class ClientCallActionAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Клиент: Онлайн-консультации"],
-        operation_summary="Принять, отклонить или завершить аудиозвонок (возвращает LiveKit токен при принятии)",
+        operation_description=CALL_CLOCK_DOC,
+        operation_summary="Принять, подтвердить подключение, отклонить или завершить аудиозвонок",
         request_body=ClientCallResponseSerializer,
         responses={status.HTTP_200_OK: "Статус звонка обновлен"}
     )
@@ -8387,17 +8391,10 @@ class ClientCallActionAPIView(APIView):
         serializer.is_valid(raise_exception=True)
         action = serializer.validated_data['action']
 
-        doctor = consultation.doctor
-        doctor_photo_url = (
-            request.build_absolute_uri(doctor.photo.url)
-            if doctor.photo else None
-        )
-
+        clock = change_call(consultation, action, serializer.validated_data.get('call_id'))
         if action == 'accept':
-            consultation.call_status = 'accepted'
-            consultation.call_offered = False
-            consultation.save(update_fields=['call_status', 'call_offered'])
-
+            doctor = consultation.doctor
+            doctor_photo_url = request.build_absolute_uri(doctor.photo.url) if doctor.photo else None
             client_parts = [p for p in (profile.lastname, profile.name) if p]
             client_name = " ".join(client_parts) if client_parts else f"Пациент #{profile.id}"
 
@@ -8410,7 +8407,7 @@ class ClientCallActionAPIView(APIView):
 
             return Response({
                 "message": "Вызов принят. Открывается экран аудиозвонка.",
-                "call_status": consultation.call_status,
+                **clock,
                 "room_name": consultation.room_name,
                 "livekit_ws_url": LIVEKIT_URL,
                 "livekit_token": lk_token,
@@ -8423,31 +8420,12 @@ class ClientCallActionAPIView(APIView):
                 "remaining_time_display": consultation.remaining_time_display,
             }, status=status.HTTP_200_OK)
 
-        elif action == 'decline':
-            consultation.call_status = 'declined'
-            consultation.call_offered = False
-            consultation.save(update_fields=['call_status', 'call_offered'])
-
-            ConsultationMessage.objects.create(
-                consultation=consultation,
-                sender_role='system',
-                text="Пациент отклонил аудиозвонок."
-            )
-
-            return Response({
-                "message": "Аудиозвонок отклонен. Вы остаетесь в чате.",
-                "call_status": consultation.call_status,
-            }, status=status.HTTP_200_OK)
-
-        elif action == 'end':
-            consultation.call_status = 'ended'
-            consultation.call_offered = False
-            consultation.save(update_fields=['call_status', 'call_offered'])
-
-            return Response({
-                "message": "Аудиозвонок завершен. Возврат в чат консультации.",
-                "call_status": consultation.call_status,
-            }, status=status.HTTP_200_OK)
+        messages = {
+            'decline': 'Аудиозвонок отклонен. Вы остаетесь в чате.',
+            'connected': 'Подключение подтверждено.',
+            'end': 'Аудиозвонок завершен. Возврат в чат консультации.',
+        }
+        return Response({'message': messages[action], **clock})
 
 
 # ==============================================================================
@@ -8569,6 +8547,7 @@ class DoctorLiveKitTokenAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Врач: Отдельная панель"],
+        operation_description=CALL_CLOCK_DOC,
         operation_summary="Получить токен LiveKit для аудиозвонка (Врач)",
         manual_parameters=DOCTOR_SWAGGER_PARAMS,
         responses={status.HTTP_200_OK: "LiveKit токен и URL комнаты"}
@@ -8605,7 +8584,7 @@ class DoctorLiveKitTokenAPIView(APIView):
             "room_name": consultation.room_name,
             "livekit_ws_url": LIVEKIT_URL,
             "livekit_token": lk_token,
-            "call_status": consultation.call_status,
+            **call_state(consultation),
             "client": {
                 "full_name": client_name,
                 "photo": client_photo_url,
@@ -8616,9 +8595,11 @@ class DoctorLiveKitTokenAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Врач: Отдельная панель"],
-        operation_summary="Завершить текущий аудиозвонок и вернуться в чат (Врач)",
+        operation_summary="Подтвердить подключение или завершить аудиозвонок (Врач)",
+        operation_description=CALL_CLOCK_DOC,
+        request_body=DoctorCallActionSerializer,
         manual_parameters=DOCTOR_SWAGGER_PARAMS,
-        responses={status.HTTP_200_OK: "Звонок завершен"}
+        responses={200: "Состояние звонка и длительность", 409: "Звонок изменился, обновите чат"}
     )
     def post(self, request, consultation_id):
         doctor = get_current_doctor(request)
@@ -8626,14 +8607,13 @@ class DoctorLiveKitTokenAPIView(APIView):
             return Response({"error": "Врач не найден."}, status=status.HTTP_403_FORBIDDEN)
 
         consultation = get_object_or_404(Consultation, id=consultation_id, doctor=doctor)
-        consultation.call_status = 'ended'
-        consultation.call_offered = False
-        consultation.save(update_fields=['call_status', 'call_offered'])
-
-        return Response({
-            "message": "Аудиозвонок завершен. Возврат в чат консультации.",
-            "call_status": consultation.call_status,
-        }, status=status.HTTP_200_OK)
+        serializer = DoctorCallActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        action = serializer.validated_data['action']
+        clock = change_call(consultation, action, serializer.validated_data.get('call_id'))
+        message = ('Подключение подтверждено.' if action == 'connected'
+                   else 'Аудиозвонок завершен. Возврат в чат консультации.')
+        return Response({'message': message, **clock})
 
 
 class ClientLiveKitTokenAPIView(APIView):
@@ -8644,6 +8624,7 @@ class ClientLiveKitTokenAPIView(APIView):
 
     @swagger_auto_schema(
         tags=["Клиент: Онлайн-консультации"],
+        operation_description=CALL_CLOCK_DOC,
         operation_summary="Получить токен LiveKit для аудиозвонка (Клиент)",
         responses={status.HTTP_200_OK: "LiveKit токен и URL комнаты"}
     )
@@ -8674,7 +8655,7 @@ class ClientLiveKitTokenAPIView(APIView):
             "room_name": consultation.room_name,
             "livekit_ws_url": LIVEKIT_URL,
             "livekit_token": lk_token,
-            "call_status": consultation.call_status,
+            **call_state(consultation),
             "doctor": {
                 "full_name": doctor.full_name,
                 "specialization": doctor.specialization,

@@ -1622,14 +1622,15 @@ class DoctorConsultationQueueSerializer(serializers.ModelSerializer):
 class ConsultationMessageSerializer(serializers.ModelSerializer):
     """Сериализатор одного сообщения в чате"""
     time_display = serializers.SerializerMethodField()
+    created_at_iso = serializers.DateTimeField(source='created_at', format='iso-8601', read_only=True)
 
     class Meta:
         model = ConsultationMessage
-        fields = ['id', 'sender_role', 'text', 'file_attachment', 'is_read', 'time_display', 'created_at']
+        fields = ['id', 'sender_role', 'text', 'file_attachment', 'is_read', 'time_display', 'created_at', 'created_at_iso']
         read_only_fields = ['id', 'sender_role', 'is_read', 'time_display', 'created_at']
 
     def get_time_display(self, obj):
-        return obj.created_at.strftime('%H:%M') if obj.created_at else ""
+        return timezone.localtime(obj.created_at).strftime('%H:%M') if obj.created_at else ""
 
 
 class CompleteConsultationSerializer(serializers.Serializer):
@@ -1768,19 +1769,26 @@ class ClientConsultationPaymentResponseSerializer(serializers.Serializer):
     test_mode = serializers.BooleanField(allow_null=True, help_text='Создан ли платёж в тестовом магазине.')
 
 
-class ClientCallResponseSerializer(serializers.Serializer):
-    """
-    Экран 6-7: Реакция клиента на предложение аудиозвонка ('Принять' / 'Отклонить' / 'Завершить')
-    """
-    ACTION_CHOICES = (
-        ('accept', 'Принять звонок'),
-        ('decline', 'Отклонить звонок'),
-        ('end', 'Завершить аудиозвонок и вернуться в чат'),
+class DoctorCallActionSerializer(serializers.Serializer):
+    call_id = serializers.IntegerField(
+        required=False, min_value=1, max_value=2**63-1,
+        help_text='ID попытки звонка из чата. Обязателен для connected. Передавайте и при завершении.',
     )
     action = serializers.ChoiceField(
-        choices=ACTION_CHOICES,
-        required=True,
-        help_text="accept — Принять, decline — Отклонить, end — Завершить звонок"
+        choices=('connected', 'end'), default='end',
+        help_text='connected после подключения звука собеседника. Пустой POST завершает звонок.',
+    )
+
+    def validate(self, attrs):
+        if attrs['action'] == 'connected' and 'call_id' not in attrs:
+            raise serializers.ValidationError({'call_id': 'Укажите идентификатор звонка.'})
+        return attrs
+
+
+class ClientCallResponseSerializer(DoctorCallActionSerializer):
+    action = serializers.ChoiceField(
+        choices=('accept', 'decline', 'connected', 'end'),
+        help_text='accept для получения токена, connected при подключении звука, decline для отказа, end при завершении.',
     )
 
 
