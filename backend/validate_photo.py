@@ -8,6 +8,10 @@ from insightface.app import FaceAnalysis
 
 logger = logging.getLogger(__name__)
 
+MIN_FACE_SCORE = 0.6
+# Compare bounding-box areas so the rule is independent of image resolution.
+MIN_SECONDARY_AREA_RATIO = 0.20
+
 
 def _log_insightface_output(*values, sep=' ', **kwargs):
     try:
@@ -47,6 +51,29 @@ class InsightFaceSingleton:
             return cls._app
 
 
+def _face_area(face):
+    x1, y1, x2, y2 = face.bbox
+    return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+def select_avatar_face(faces):
+    """Use the same foreground face for upload validation and generation."""
+    if not faces:
+        return None, "На фото не найдено лицо. Загрузите четкое селфи."
+
+    reliable = sorted(
+        (face for face in faces if face.det_score >= MIN_FACE_SCORE and _face_area(face) > 0),
+        key=_face_area, reverse=True,
+    )
+    # If the main face is unclear, do not use a small portrait behind it.
+    if not reliable or _face_area(reliable[0]) < MIN_SECONDARY_AREA_RATIO * max(map(_face_area, faces)):
+        return None, "Лицо распознано неуверенно. Попробуйте сделать фото при хорошем освещении."
+
+    if len(reliable) > 1 and _face_area(reliable[1]) >= MIN_SECONDARY_AREA_RATIO * _face_area(reliable[0]):
+        return None, "На фото распознано несколько лиц. Выберите фото, где крупно видно только ваше лицо."
+    return reliable[0], None
+
+
 def validate_user_avatar(image_file):
     """
     Проверяет загруженный файл изображения на пригодность для генерации.
@@ -66,23 +93,8 @@ def validate_user_avatar(image_file):
         if img is None:
             return False, "Не удалось прочитать файл как изображение."
 
-        # Детектируем лица
-        faces = app.get(img)
-
-        # 1. Проверка на наличие
-        if len(faces) == 0:
-            return False, "На фото не найдено лицо. Загрузите четкое селфи."
-
-        # 2. Проверка на количество
-        if len(faces) > 1:
-            return False, "На фото найдено несколько лиц. Загрузите фото, где вы один(одна)."
-
-        # 3. Проверка уверенности детектирования
-        face = faces[0]
-        if face.det_score < 0.6:
-            return False, "Лицо распознано неуверенно. Попробуйте сделать фото при хорошем освещении."
-
-        return True, None
+        face, error = select_avatar_face(app.get(img))
+        return face is not None, error
 
     except Exception:
         logger.exception('Could not validate a profile photo')

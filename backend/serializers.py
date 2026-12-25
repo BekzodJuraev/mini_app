@@ -1,6 +1,8 @@
 from rest_framework import serializers
 import config
 from .max_bot import verified_max_id
+from .doctor_photos import doctor_photo_url
+from .health_scales import read_scales, scale_rows
 from .notification_text import localized_title, notification_labels
 from .models import ConsultationPayment
 from .models import Profile,Categories_Quest,Quest,Tests,Chat,Tracking_Habit,Habit,Drugs,Rentgen,Pet,Calories,PetChat,Pet_Drugs,Pet_Check_Drugs,Notification_drugs,NutritionGoal,Test,Question,Notification,NutritionGoalPet,PetCalories,Notification_Pet_drugs,Tests_Pet,Critical_analysis,CyclePeriod,DailyLog,MenHealthProfile,FemaleHealthProfile,NotificationFemale,ChildMeasurement,ChildIllnessReport,ChildHealthAnalysisProfile,ChildCalendarEvent,DoctorProfile, Consultation, ConsultationMessage,DoctorWithdrawal
@@ -714,6 +716,7 @@ class SubscriptionFields(serializers.Serializer):
 
 
 class ProfileSer(SubscriptionFields, serializers.ModelSerializer):
+    profile_id = serializers.IntegerField(source='pk', read_only=True)
     age=serializers.IntegerField()
     notification_labels = serializers.SerializerMethodField(
         help_text="Подписи для локальных уведомлений и кнопки в колокольчике на языке приложения."
@@ -724,17 +727,18 @@ class ProfileSer(SubscriptionFields, serializers.ModelSerializer):
 
     class Meta:
         model=Profile
-        fields=['name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until','trial_available','notification_labels']
+        fields=['profile_id','name','lastname','middle_name','gender','age','photo','life_expectancy','balance','IK','place_of_residence','date_birth','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus','analysis_risk','has_subscription','subscription_until','trial_available','notification_labels']
 
 
 
 class ProfileUpdateSer(SubscriptionFields, serializers.ModelSerializer):
+    profile_id = serializers.IntegerField(source='pk', read_only=True)
     email=serializers.EmailField(source="username.email")
     login=serializers.CharField(source="username.username")
 
     class Meta:
         model=Profile
-        fields=['login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_language','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until','trial_available']
+        fields=['profile_id','login','name','lastname','middle_name','gender','date_birth','photo','place_of_residence','email','nickname','timezone','notification_language','notification_drugs','notification_health','notification_calories','notification_habit','notification_female','medical_history','height','weight','has_subscription','subscription_until','trial_available']
 
     def update(self, instance, validated_data):
 
@@ -770,22 +774,21 @@ class ProfileUpdateSer(SubscriptionFields, serializers.ModelSerializer):
 
 
 class ProfileMainSystemSer(serializers.ModelSerializer):
-    # RespiratorySystem=RespiratorySystemSer(source='res')
-    # CardiovascularSystem=CardiovascularSystemSer(source='cardi')
-    # SkeletalMuscleSystem=SkeletalMuscleSystemSer(source='skelet')
-    # EndocrineSystem=EndocrineSystemSer(source='endoc')
-    # ImmuneSystem=ImmuneSystemSer(source='immune')
-    # DigestiveSystem=DigestiveSystemSer(source='digestive')
-    # ExcretorySystem=ExcretorySystemSer(source='excretor')
-    # DentalJawSystem=DentalJawSystemSer(source='dental')
-    # SensorySystem=SensorySystemSer(source='sensor')
-    # HematopoieticMetabolicSystem=HematopoieticMetabolicSystemSer(source='hemato')
-    # MentalHealthSystem=MentalHealthSystemSer(source='mental')
+    profile_id = serializers.IntegerField(source='pk', read_only=True)
+    health_system = serializers.SerializerMethodField()
 
     class Meta:
-        model=Profile
-        #fields=['name','Overall_tone','RespiratorySystem','CardiovascularSystem','SkeletalMuscleSystem','EndocrineSystem','ImmuneSystem','DigestiveSystem','ExcretorySystem','DentalJawSystem','SensorySystem','HematopoieticMetabolicSystem','MentalHealthSystem']
-        fields=['name','health_system']
+        model = Profile
+        fields = ['profile_id', 'name', 'health_system']
+
+    def get_health_system(self, obj):
+        return scale_rows(obj)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not data['health_system']:
+            data['message'] = 'waiting data'
+        return data
 
 
 class NutritionGoalSerializer(serializers.ModelSerializer):
@@ -970,12 +973,18 @@ class CountHabitSer(serializers.Serializer):
 
 
 class GetRelationship(serializers.ModelSerializer):
+    profile_id = serializers.IntegerField(source='pk', read_only=True)
+    health_system = serializers.SerializerMethodField()
+
+    def get_health_system(self, obj):
+        return read_scales(obj.health_system)
+
     token=serializers.SerializerMethodField()
     percentage_food = serializers.IntegerField(source='food_percentage')
     tests_count=serializers.IntegerField()
     class Meta:
         model=Profile
-        fields=['name','token','who_is','health_system','lastname','middle_name','photo','date_birth','percentage_food','tests_count','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus']
+        fields=['profile_id','name','token','who_is','health_system','lastname','middle_name','photo','date_birth','percentage_food','tests_count','pressure_test','life_expectancy_json','health_recommendations','risk_test','pressure_plus','diary_plus']
 
 
     # def get_tests_count(self,obj):
@@ -1490,6 +1499,11 @@ class ConsultationHistoryItemSerializer(serializers.ModelSerializer):
 
 class DoctorCabinetSerializer(serializers.ModelSerializer):
     """Полные данные для главного экрана 'Мой кабинет / Профиль' врача"""
+    photo = serializers.SerializerMethodField()
+
+    def get_photo(self, obj):
+        return doctor_photo_url(obj, self.context.get('request'))
+
     experience_years = serializers.IntegerField(read_only=True)
     experience_display = serializers.CharField(read_only=True)
     service_commission_percent = serializers.IntegerField(read_only=True)
@@ -1750,7 +1764,7 @@ class ClientConsultationPaymentResponseSerializer(serializers.Serializer):
     payment_remaining_seconds = serializers.IntegerField(help_text='Остаток из 600 секунд до конца оплаты.')
     payment_expired = serializers.BooleanField(help_text='При true удалите старую ссылку и предложите новую заявку.')
     message = serializers.CharField()
-    next_action = serializers.ChoiceField(choices=['pay', 'open_payment', 'check_payment', 'open_chat', 'new_consultation'])
+    next_action = serializers.ChoiceField(choices=['pay', 'open_payment', 'check_payment', 'open_chat', 'open_result', 'new_consultation'])
     is_chat_active = serializers.BooleanField()
     doctor = serializers.DictField(help_text='id, full_name и specialization выбранного врача.')
     code = serializers.CharField(required=False)

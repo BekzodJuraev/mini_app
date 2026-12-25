@@ -6,6 +6,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
@@ -13,6 +14,7 @@ from rest_framework.test import APIClient
 from . import tasks
 from .avatar_generator import avatar_gender, generate_avatars_for_profile
 from .models import Notification, Profile, Tests
+from .validate_photo import select_avatar_face
 
 
 class AppTestCase(TestCase):
@@ -23,6 +25,46 @@ class AppTestCase(TestCase):
         ])[0]
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=user).key)
+
+
+class AvatarPhotoTests(AppTestCase):
+    @staticmethod
+    def face(width, height, score):
+        return SimpleNamespace(bbox=[0, 0, width, height], det_score=score)
+
+    @patch('backend.update.Thread')
+    @patch('backend.validate_photo.InsightFaceSingleton.get_app')
+    def test_upload_ignores_poster_but_rejects_second_person(self, get_app, _):
+        image = cv2.imencode('.jpg', np.zeros((303, 227, 3), dtype=np.uint8))[1].tobytes()
+
+        def upload(faces):
+            get_app.return_value.get.return_value = faces
+            photo = SimpleUploadedFile('portrait.jpg', image, content_type='image/jpeg')
+            return self.client.patch('/api/profile/update', {'photo': photo}, format='multipart')
+
+        main = self.face(34, 46, 0.859)
+        with TemporaryDirectory() as temp, self.settings(MEDIA_ROOT=temp):
+            accepted = upload([self.face(12, 14, 0.512), main])
+            self.assertEqual(accepted.status_code, 200, accepted.data)
+            self.profile.refresh_from_db()
+            saved = self.profile.photo.name
+            self.assertEqual(Path(self.profile.photo.path).read_bytes(), image)
+            rejected = upload([main, self.face(28, 40, 0.92)])
+            self.assertEqual(rejected.status_code, 400)
+            self.assertIn('несколько лиц', rejected.data['errors']['photo'][0])
+            self.profile.refresh_from_db()
+            self.assertEqual(self.profile.photo.name, saved)
+
+    def test_face_selection_by_confidence_and_relative_area(self):
+        main = self.face(100, 100, 0.85)
+        for other in (self.face(30, 40, 0.98), self.face(110, 110, 0.55)):
+            for faces in ([main, other], [other, main]):
+                self.assertIs(select_avatar_face(faces)[0], main)
+        self.assertIsNone(select_avatar_face([main, self.face(40, 50, 0.6)])[0])
+        self.assertIn('не найдено', select_avatar_face([])[1])
+        unclear = self.face(100, 100, 0.55)
+        for faces in ([unclear], [unclear, self.face(20, 20, 0.99)]):
+            self.assertIn('неуверенно', select_avatar_face(faces)[1])
 
 
 class AvatarGenderTests(AppTestCase):
@@ -39,7 +81,9 @@ class AvatarGenderTests(AppTestCase):
     @patch('backend.avatar_generator.get_swapper')
     @patch('backend.avatar_generator.InsightFaceSingleton.get_app')
     def test_api_and_generator_use_the_family_profiles_own_templates(self, face_app, swapper, _, worker):
-        face_app.return_value.get.return_value = [SimpleNamespace(bbox=[0, 0, 2, 2])]
+        person = SimpleNamespace(bbox=[0, 0, 2, 2], det_score=0.86)
+        weak_detection = SimpleNamespace(bbox=[0, 0, 3, 3], det_score=0.51)
+        face_app.return_value.get.side_effect = [[weak_detection, person], [person]] * 2
         swapper.return_value.get.side_effect = lambda img, *args, **kwargs: img
         Profile.objects.filter(pk=self.profile.pk).update(generated_avatars=['/parent/normal.png'])
         with TemporaryDirectory() as temp, self.settings(BASE_DIR=temp, MEDIA_ROOT=temp):
@@ -58,6 +102,7 @@ class AvatarGenderTests(AppTestCase):
                 self.assertEqual(child.post('/api/profile/avatar').status_code, 202)
                 self.assertEqual(worker.call_args.kwargs['args'], (member.pk,))
                 self.assertTrue(generate_avatars_for_profile(member))
+                self.assertIs(swapper.return_value.get.call_args.args[2], person)
                 result = child.get('/api/profile/main/avatar').json()
                 self.assertIn(f'/result_avatar/{member.pk}/normal-{folder}_', result['main_avatar'])
                 member.refresh_from_db()

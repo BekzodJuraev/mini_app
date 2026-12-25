@@ -6,6 +6,7 @@ from datetime import datetime, time, timedelta
 from django.db import transaction
 from django.utils import timezone
 
+from .health_scales import SCALE_QUERY
 from .models import Chat, Profile
 from .profile_time import get_profile_timezone
 from .prompt import recalculate_health_math
@@ -99,6 +100,8 @@ def classify_events(message, sections=(), previous_topic=None):
     if not events and not NEGATED.search(text):
         # A follow-up question must not hide a symptom statement in the same message.
         has_personal_onset = ONSET.search(text) and SYMPTOM.search(text)
+        if SCALE_QUERY.search(text) and not SYMPTOM.search(text):
+            return {}
         if 'health_update' in sections or has_personal_onset or (not sections and SYMPTOM.search(text) and '?' not in text):
             events['general'] = 'reported'
     return events

@@ -1,3 +1,6 @@
+from .health_scales import read_scales
+
+
 def get_user_and_pet_context(profile):
     from datetime import timedelta
     from django.db.models import Count, Q
@@ -271,7 +274,7 @@ def get_user_and_pet_context(profile):
         """
         Расчет текущего аватара и лаконичной причины выбора на основе обновленной иерархии.
         """
-        health_data = getattr(p, "health_system", {}) or {}
+        health_data = read_scales(p.health_system)
 
         def get_score(data: dict, key: str, default: float = 10.0) -> float:
             val = data.get(key, default)
@@ -526,7 +529,7 @@ def get_user_and_pet_context(profile):
             "height": member.height,
             "weight": member.weight,
             "medical_history_anamnesis": member.medical_history or {},
-            "health_indicators_score": member.health_system or {},
+            "health_indicators_score": read_scales(member.health_system),
             "active_drugs_list": get_object_drugs(member),
             "habits": m_habits,
             "recent_medical_tests": m_tests_history,
@@ -728,11 +731,11 @@ def get_user_and_pet_context(profile):
             "weight": profile.weight,
             "place_of_residence": profile.place_of_residence,
             "medical_history_anamnesis": profile.medical_history or {},
-            "health_indicators_score": profile.health_system or {},
+            "health_indicators_score": read_scales(profile.health_system),
             "calculated_life_expectancy": profile.life_expectancy,
             "active_drugs_list": get_object_drugs(profile),
         },
-        "user_avatar": get_avatar_info(profile, profile.previous_health_system),
+        "user_avatar": get_avatar_info(profile, read_scales(profile.previous_health_system)),
         "user_nutrition_and_water_goals": user_nutrition_goals,
         "user_family_members": family_data,
         "user_children_health": children_health_data,

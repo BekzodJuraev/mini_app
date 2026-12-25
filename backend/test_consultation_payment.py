@@ -1,9 +1,15 @@
 from datetime import timedelta
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlparse
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import requests
+from PIL import Image
 from django.contrib.auth.models import User
+from django.core.files.base import ContentFile
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
@@ -99,6 +105,63 @@ class ConsultationPaymentTests(TestCase):
         self.assertEqual(result.data['status'], 'cancelled')
         self.assertFalse(result.data['confirmation_url'])
         self.assertFalse(result.data['is_chat_active'])
+
+    def test_completed_visit_ignores_obsolete_pending_checkout(self, api):
+        self.open_checkout(api)
+        api.reset_mock()
+        Consultation.objects.filter(pk=self.consultation.pk).update(
+            status='completed', is_paid=True, completed_at=timezone.now(),
+        )
+        result = self.client.get(self.url)
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(result.data['is_paid'])
+        self.assertEqual(result.data['status'], 'completed')
+        self.assertEqual(result.data['next_action'], 'open_result')
+        self.assertFalse(result.data['is_chat_active'])
+        self.assertFalse(result.data['confirmation_url'])
+        self.assertIsNone(result.data['payment_status'])
+        api.assert_not_called()
+
+    def test_payment_after_doctor_completion_shows_result(self, api):
+        order = self.open_checkout(api)
+        api.side_effect = [self.reply(order.pk, 'waiting_for_capture'), self.reply(order.pk, 'succeeded')]
+        self.assertEqual(self.client.get(self.url).data['next_action'], 'open_chat')
+        complete = f'/api/doctor/competechat/{self.consultation.pk}?telegram_id=123'
+        self.assertEqual(APIClient().post(complete, {'doctor_conclusion': 'Тест'}).status_code, 200)
+        api.reset_mock()
+        for _ in range(2):
+            result = self.client.get(self.url)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.data['status'], 'completed')
+            self.assertIs(result.data['is_paid'], True)
+            self.assertEqual(result.data['next_action'], 'open_result')
+            self.assertEqual(result.data['payment_status'], 'succeeded')
+            self.assertEqual(result.data['payment_id'], str(order.pk))
+            self.assertFalse(result.data['confirmation_url'])
+        api.assert_not_called()
+
+    def test_doctor_preview_reused_across_endpoints_and_changes_on_replacement(self, api):
+        with TemporaryDirectory() as root, self.settings(MEDIA_ROOT=root):
+            original = BytesIO()
+            Image.effect_noise((1600, 1200), 48).convert('RGB').save(original, 'JPEG', quality=95)
+            self.doctor.photo.save('portrait.jpg', ContentFile(original.getvalue()))
+            Consultation.objects.filter(pk=self.consultation.pk).update(status='active', is_paid=True)
+            cabinet = '/api/doctor/cabinet?telegram_id=123'
+            url = APIClient().get(cabinet).data['photo']
+            self.assertTrue(url.startswith('http://testserver/media/doctors/previews/'))
+            preview = Path(root, urlparse(url).path.removeprefix('/media/'))
+            self.assertLess(preview.stat().st_size, len(original.getvalue()))
+            self.assertEqual(Path(self.doctor.photo.path).read_bytes(), original.getvalue())
+            with Image.open(preview) as image:
+                self.assertEqual(image.format, 'WEBP')
+                self.assertEqual(image.size, (384, 288))
+            with patch('backend.doctor_photos.Image.open', side_effect=AssertionError('thumbnail cache missed')):
+                for path in (self.chat, self.url, self.chat.replace('/chat', '/livekit-token')):
+                    with patch('backend.views.generate_livekit_token', return_value='test'):
+                        self.assertEqual(self.client.get(path).data['doctor']['photo'], url)
+            self.doctor.photo.save('new.jpg', ContentFile(original.getvalue()))
+            self.assertNotEqual(self.client.get(self.chat).data['doctor']['photo'], url)
+            api.assert_not_called()
 
     def test_exact_deadline_and_reentry_without_any_checkout(self, api):
         deadline = self.consultation.created_at + timedelta(minutes=10)

@@ -7,7 +7,7 @@ import cv2
 import insightface
 from django.conf import settings
 
-from .validate_photo import InsightFaceSingleton, configure_insightface_logging
+from .validate_photo import InsightFaceSingleton, configure_insightface_logging, select_avatar_face
 
 _SWAPPER = None
 _SWAPPER_LOCK = Lock()
@@ -64,16 +64,11 @@ def generate_avatars_for_profile(profile, request=None):
         return False
 
     app = InsightFaceSingleton.get_app()
-    swapper = get_swapper()
-
-    user_faces = app.get(user_img)
-    if not user_faces:
+    user_face, _ = select_avatar_face(app.get(user_img))
+    if user_face is None:
         return False
 
-    user_face = max(
-        user_faces,
-        key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
-    )
+    swapper = get_swapper()
 
     # 1. ОЧИСТКА: если папка пользователя с результатами уже существует — удаляем её полностью
     if os.path.exists(abs_output_dir):
